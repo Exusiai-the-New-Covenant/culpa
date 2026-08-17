@@ -1,0 +1,17 @@
+# The binary, when built in place with `go build`.
+/culpa
+/culpa.exe
+
+# Release artifacts.
+/dist/
+
+# Go test and coverage output.
+*.test
+*.out
+coverage.txt
+
+# Editors and OS noise.
+.DS_Store
+.idea/
+.vscode/
+*.swp

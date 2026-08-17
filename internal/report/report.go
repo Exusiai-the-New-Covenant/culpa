@@ -1,0 +1,172 @@
+// Package report renders a diagnosis for humans and for machines.
+//
+// The JSON form is the contract an agent reads, so it stays flat, small, and
+// free of anything that varies between runs on identical input.
+package report
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"strings"
+
+	"github.com/KazdelPotatoLover/culpa/internal/diagnose"
+)
+
+// Exit codes encode the verdict so a shell caller can branch without parsing.
+const (
+	ExitNotReproduced  = 0
+	ExitCausedByChange = 1
+	ExitPreExisting    = 2
+	ExitFlaky          = 3
+	ExitInconclusive   = 4
+)
+
+// ExitCode maps a verdict to a process exit status.
+func ExitCode(rep diagnose.Report) int {
+	switch rep.Verdict {
+	case diagnose.NotReproduced:
+		return ExitNotReproduced
+	case diagnose.CausedByChange:
+		return ExitCausedByChange
+	case diagnose.PreExisting:
+		return ExitPreExisting
+	case diagnose.Flaky:
+		return ExitFlaky
+	default:
+		return ExitInconclusive
+	}
+}
+
+// RunLine formats one completed run for live progress.
+func RunLine(run diagnose.Run) string {
+	tree := run.Tree
+	if tree == diagnose.TreeBaseline {
+		tree = "baseline"
+	}
+	detail := ""
+	if run.Signature != nil {
+		detail = truncate(run.Signature.Describe(), 60)
+	}
+	return fmt.Sprintf("  %-9s %-8s %6s  %s",
+		tree, strings.ToUpper(run.Outcome), formatMillis(run.Millis), detail)
+}
+
+// JSON writes the machine-readable form.
+func JSON(w io.Writer, rep diagnose.Report) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(rep)
+}
+
+// Human writes the verdict block that follows the progress lines.
+func Human(w io.Writer, rep diagnose.Report) {
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, headline(rep.Verdict))
+	fmt.Fprintln(w)
+	for _, line := range body(rep) {
+		fmt.Fprintln(w, "  "+line)
+	}
+	for _, note := range rep.Notes {
+		fmt.Fprintln(w, "  "+note)
+	}
+	fmt.Fprintln(w)
+}
+
+func headline(v diagnose.Verdict) string {
+	switch v {
+	case diagnose.NotReproduced:
+		return "NOT REPRODUCED"
+	case diagnose.Flaky:
+		return "FLAKY"
+	case diagnose.PreExisting:
+		return "PRE-EXISTING"
+	case diagnose.CausedByChange:
+		return "CAUSED BY YOUR CHANGE"
+	default:
+		return "INCONCLUSIVE"
+	}
+}
+
+func body(rep diagnose.Report) []string {
+	var lines []string
+
+	switch rep.Verdict {
+	case diagnose.NotReproduced:
+		lines = append(lines, "The command passes in your working tree. There is no failure to attribute.")
+
+	case diagnose.Flaky:
+		lines = append(lines, "The same tree produced different outcomes across runs.")
+		lines = append(lines, "culpa stops here: attributing an unstable failure would be guesswork.")
+
+	case diagnose.PreExisting:
+		if rep.Signature != nil {
+			lines = append(lines, fmt.Sprintf("%s already fails at HEAD (%s).",
+				rep.Signature.Describe(), shortSHA(rep.BaselineSHA)))
+		}
+		// With nothing uncommitted there is no change to exonerate, and the
+		// note already says so.
+		if len(rep.ChangedFiles) > 0 {
+			lines = append(lines, "Your uncommitted changes did not cause this.")
+		}
+
+	case diagnose.CausedByChange:
+		if len(rep.NewFailures) > 0 {
+			lines = append(lines, fmt.Sprintf("%s fails in your working tree and not at HEAD (%s).",
+				strings.Join(rep.NewFailures, ", "), shortSHA(rep.BaselineSHA)))
+		} else if rep.Signature != nil {
+			lines = append(lines, fmt.Sprintf("%s fails in your working tree and not at HEAD (%s).",
+				rep.Signature.Describe(), shortSHA(rep.BaselineSHA)))
+		}
+		if len(rep.AlsoFailingAtHead) > 0 {
+			lines = append(lines, "Already failing at HEAD, not yours: "+strings.Join(rep.AlsoFailingAtHead, ", "))
+		}
+		lines = append(lines, changedSummary(rep.ChangedFiles))
+		lines = append(lines, "culpa does not narrow further than the change as a whole.")
+
+	case diagnose.Inconclusive:
+		if rep.Reason != "" {
+			lines = append(lines, rep.Reason+".")
+		}
+		if rep.Hint != "" {
+			lines = append(lines, "Hint: "+rep.Hint)
+		}
+	}
+
+	if len(rep.Linked) > 0 && rep.Verdict != diagnose.NotReproduced {
+		lines = append(lines, "Linked into the baseline checkout: "+strings.Join(rep.Linked, ", "))
+	}
+	return lines
+}
+
+func changedSummary(files []string) string {
+	switch n := len(files); {
+	case n == 0:
+		return "No uncommitted files."
+	case n <= 4:
+		return fmt.Sprintf("%d uncommitted file(s): %s", n, strings.Join(files, ", "))
+	default:
+		return fmt.Sprintf("%d uncommitted files, including %s", n, strings.Join(files[:3], ", "))
+	}
+}
+
+func shortSHA(sha string) string {
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	return sha
+}
+
+func formatMillis(ms int64) string {
+	if ms < 1000 {
+		return fmt.Sprintf("%dms", ms)
+	}
+	return fmt.Sprintf("%.1fs", float64(ms)/1000)
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n-1] + "…"
+}
