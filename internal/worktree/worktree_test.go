@@ -77,6 +77,24 @@ func TestCreateChecksOutHeadNotWorkingTree(t *testing.T) {
 	}
 }
 
+func TestPreflightLeavesNoGitMetadataProbe(t *testing.T) {
+	root := newTestRepo(t)
+	before, err := os.ReadDir(filepath.Join(root, ".git"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Preflight(context.Background(), root); err != nil {
+		t.Fatalf("Preflight: %v", err)
+	}
+	after, err := os.ReadDir(filepath.Join(root, ".git"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != len(before) {
+		t.Fatalf("preflight left Git metadata behind: before=%d after=%d", len(before), len(after))
+	}
+}
+
 // TestCloseNeverFollowsSymlinks is the safety property the whole design rests
 // on. The worktree contains a symlink pointing at the user's real node_modules.
 // Tearing the worktree down must unlink it, never descend into it.

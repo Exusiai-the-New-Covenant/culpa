@@ -161,10 +161,10 @@ it did not write. Real transcript from this repo's test project:
 
 === what culpa concludes ===
 culpa: go test ./...
-  current   FAIL      115ms  TestAdd
-  current   FAIL      114ms  TestAdd
-  current   FAIL      115ms  TestAdd
-  baseline  FAIL       84ms  output digest e389cb89
+  current#1    FAIL     exit=1    115ms  TestAdd
+  current#2    FAIL     exit=1    114ms  TestAdd
+  current#3    FAIL     exit=1    115ms  TestAdd
+  baseline#1   FAIL     exit=1     84ms  output digest e389cb89
 
 CAUSED BY YOUR CHANGE
 
@@ -234,7 +234,9 @@ Go 1.21+. No third-party dependencies.
 | 4    | `inconclusive`     | the question could not be asked; see the hint      |
 
 The set is closed — every path ends at exactly one of these. `inconclusive`
-always carries a reason and, where one exists, a suggested fix.
+always carries a failed stage, a reason and, where one exists, a suggested fix.
+Recognised environment blockers refine `inconclusive`; they do not introduce a
+new verdict or exit code.
 
 ```sh
 culpa -- pytest tests/ || case $? in
@@ -315,6 +317,19 @@ If the baseline fails with a "cannot find module"-shaped error that your working
 tree did not produce, culpa reports `inconclusive` and points at `--link` rather
 than blaming your change.
 
+## Environment diagnostics
+
+After the first working-tree failure, culpa checks that the system temporary
+directory and Git's common metadata directory are writable before spending more
+runs. It also recognises conservative classes of external failure: command
+startup, timeout, permission or sandbox restrictions, socket binding, occupied
+ports, missing dependencies, unavailable services and exhausted resources.
+
+An environment marker does not automatically exonerate the change. If it occurs
+only in the modified tree and HEAD passes, the verdict is still
+`caused_by_change`. It becomes `inconclusive` when the same blocker affects both
+trees, prevents the baseline from running, or makes repeated runs disagree.
+
 **On safety:** the symlinks point at real directories in your tree, so teardown
 unlinks them explicitly before letting git remove the worktree — `os.Remove` on
 a symlink removes the link and never touches its target. There is a test
@@ -339,16 +354,29 @@ culpa --json -- go test ./...
   },
   "new_failures": ["TestAdd"],
   "runs": [
-    {"tree": "current", "outcome": "fail", "ms": 130},
-    {"tree": "current", "outcome": "fail", "ms": 132},
-    {"tree": "current", "outcome": "fail", "ms": 127},
     {
-      "tree": "baseline", "outcome": "fail", "ms": 76,
+      "tree": "current", "attempt": 1, "outcome": "fail",
+      "exit_code": 1, "ms": 130,
+      "stdout_log": "current-1.stdout.log",
+      "stderr_log": "current-1.stderr.log"
+    },
+    {
+      "tree": "current", "attempt": 2, "outcome": "fail", "exit_code": 1, "ms": 132,
+      "stdout_log": "current-2.stdout.log", "stderr_log": "current-2.stderr.log"
+    },
+    {
+      "tree": "current", "attempt": 3, "outcome": "fail", "exit_code": 1, "ms": 127,
+      "stdout_log": "current-3.stdout.log", "stderr_log": "current-3.stderr.log"
+    },
+    {
+      "tree": "baseline", "attempt": 1, "outcome": "fail", "exit_code": 1, "ms": 76,
+      "stdout_log": "baseline-1.stdout.log", "stderr_log": "baseline-1.stderr.log",
       "signature": {"kind": "output_hash", "value": ["e389cb89…"]}
     }
   ],
   "baseline_sha": "1335c21d2a5b42b49167e025ecf04d9e98a2e88d",
   "changed_files": ["calc/calc.go"],
+  "log_dir": "/tmp/culpa-logs-123456789",
   "notes": ["HEAD also fails, but differently (output digest e389cb89), so it does not explain this failure."]
 }
 ```
@@ -362,9 +390,20 @@ Field notes:
 - A run in `runs` carries a `signature` **only when it differs** from the
   top-level one. A failed run without it matched the headline failure. This
   keeps the report small on suites that fail fifty tests at once.
-- `reason` and `hint` appear on `inconclusive`.
+- Every run includes its attempt number and exit code. `stdout_log` and
+  `stderr_log` are relative to `log_dir`.
+- `stage`, `reason` and `hint` appear on `inconclusive`. Recognised blockers add
+  an `environment` object with `kind`, `tree`, `attempt` and `marker`.
 - Report goes to stdout; per-run progress goes to stderr, so `--json` piped
   anywhere stays clean. `--quiet` suppresses progress entirely.
+
+For every verdict except `not_reproduced`, culpa retains complete stdout and
+stderr in a private temporary directory and prints its path. Passing-run logs
+are deleted. Use `--log-dir` to choose the parent directory or
+`--no-keep-logs` to disable retention. Test output may contain secrets; retained
+logs are mode `0600` inside a mode `0700` directory and are not deleted
+automatically. Prefer a directory outside the working tree so the test command
+cannot observe its own logs.
 
 ## Flags
 
@@ -373,6 +412,8 @@ Field notes:
 --timeout D           maximum duration of a single run (default 10m)
 --json                emit the report as JSON on stdout
 --quiet               suppress per-run progress on stderr
+--log-dir DIR         parent directory for retained stdout/stderr logs
+--no-keep-logs        do not retain logs for non-passing verdicts
 --signature-regex RE  identify the failure with this regexp instead of
                       detecting the test framework
 --link PATH           gitignored path to symlink into the baseline checkout
@@ -392,6 +433,11 @@ Field notes:
   `inconclusive`.
 - **It answers attribution, not location.** `caused_by_change` means "somewhere
   in your uncommitted diff". It does not narrow to a file, a hunk, or a line.
+- **Environment detection is intentionally conservative.** culpa does not probe
+  arbitrary Docker, Redis or database services; it classifies known blockers
+  from setup failures and command output.
+- **Retained logs can contain sensitive output and consume disk.** They are
+  private by default but remain until you delete them.
 - **Suites that are not hermetic** — that write to a shared database, bind a
   fixed port, or depend on cwd — may behave differently in the baseline
   checkout. Two suites cannot run at the same time, but they do run in

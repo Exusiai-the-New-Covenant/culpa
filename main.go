@@ -47,6 +47,8 @@ func main() {
 		timeout     = fs.Duration("timeout", 10*time.Minute, "maximum duration of a single run")
 		asJSON      = fs.Bool("json", false, "emit the report as JSON on stdout")
 		quiet       = fs.Bool("quiet", false, "suppress per-run progress on stderr")
+		logDir      = fs.String("log-dir", "", "parent directory for retained stdout/stderr logs")
+		noKeepLogs  = fs.Bool("no-keep-logs", false, "do not retain stdout/stderr logs for non-passing verdicts")
 		sigRegex    = fs.String("signature-regex", "", "identify the failure with this regexp instead of detecting the test framework")
 		noDefaults  = fs.Bool("no-default-links", false, "do not link the built-in allowlist of gitignored paths")
 		showVersion = fs.Bool("version", false, "print version and exit")
@@ -65,6 +67,10 @@ func main() {
 	if len(command) == 0 {
 		fs.Usage()
 		os.Exit(64) // EX_USAGE
+	}
+	if *noKeepLogs && *logDir != "" {
+		fmt.Fprintln(os.Stderr, "culpa: --log-dir and --no-keep-logs cannot be used together")
+		os.Exit(64)
 	}
 
 	var re *regexp.Regexp
@@ -95,12 +101,14 @@ func main() {
 	defer stop()
 
 	opts := diagnose.Options{
-		Command: command,
-		Dir:     cwd,
-		Timeout: *timeout,
-		Runs:    *runs,
-		Links:   linkPaths,
-		Regex:   re,
+		Command:  command,
+		Dir:      cwd,
+		Timeout:  *timeout,
+		Runs:     *runs,
+		Links:    linkPaths,
+		Regex:    re,
+		KeepLogs: !*noKeepLogs,
+		LogDir:   *logDir,
 	}
 	if !*quiet {
 		fmt.Fprintf(os.Stderr, "culpa: %s\n", strings.Join(command, " "))
@@ -134,6 +142,7 @@ Examples:
   culpa -- go test ./internal/api
   culpa --json -- pytest tests/test_user.py
   culpa --link node_modules -- npm test
+  culpa --log-dir /tmp/culpa-logs -- pytest tests/test_user.py
   culpa --runs 1 -- cargo test          # skip flake detection on a slow suite
 
 Verdicts and exit codes:

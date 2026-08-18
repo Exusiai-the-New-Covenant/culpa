@@ -148,10 +148,10 @@ Agent 改完代码跑测试，挂了一个。它分不清三种情况：
 
 === what culpa concludes ===
 culpa: go test ./...
-  current   FAIL      115ms  TestAdd
-  current   FAIL      114ms  TestAdd
-  current   FAIL      115ms  TestAdd
-  baseline  FAIL       84ms  output digest e389cb89
+  current#1    FAIL     exit=1    115ms  TestAdd
+  current#2    FAIL     exit=1    114ms  TestAdd
+  current#3    FAIL     exit=1    115ms  TestAdd
+  baseline#1   FAIL     exit=1     84ms  output digest e389cb89
 
 CAUSED BY YOUR CHANGE
 
@@ -188,8 +188,9 @@ go build -o culpa .
 | 3      | `flaky`            | 同一棵树多次运行结果不一致             |
 | 4      | `inconclusive`     | 这个问题问不出来，看 hint              |
 
-这个集合是封闭的——每条路径都恰好落在其中一个上。`inconclusive` 一定带原因，
-能给出建议时也带建议。
+这个集合是封闭的——每条路径都恰好落在其中一个上。`inconclusive` 一定带失败阶段
+和原因，能给出建议时也带建议。识别出的环境阻塞只会细化 `inconclusive`，不会新增
+判定或退出码。
 
 ```sh
 culpa -- pytest tests/ || case $? in
@@ -262,6 +263,16 @@ culpa --link .cache --link fixtures/big -- npm test
 如果 baseline 挂在一个形如「找不到模块」的错误上，而你的工作区并没有产生这个
 错误，culpa 会报 `inconclusive` 并指向 `--link`，而不是赖到你的改动头上。
 
+## 环境诊断
+
+工作区第一次失败后，culpa 会先检查系统临时目录和 Git 公共元数据目录是否可写，再
+花时间做重复运行。它还会保守识别几类外部问题：命令启动失败、超时、权限或沙箱
+限制、端口绑定、地址占用、依赖缺失、外部服务不可用和资源耗尽。
+
+出现环境标记并不会自动替改动免责。如果问题只出现在修改后的工作区而 HEAD 能通过，
+判定仍是 `caused_by_change`。只有同一阻塞同时影响两棵树、阻止 baseline 运行，或者
+让重复运行产生不同结果时，才返回 `inconclusive`。
+
 **关于安全：**这些 symlink 指向的是你树里真实的目录，所以清理时会先显式地把它们
 unlink 掉，再让 git 删除 worktree——`os.Remove` 作用在一个 symlink 上只会删掉那个
 链接，绝不碰它指向的东西。有一个测试（`TestCloseNeverFollowsSymlinks`）会在
@@ -285,16 +296,29 @@ culpa --json -- go test ./...
   },
   "new_failures": ["TestAdd"],
   "runs": [
-    {"tree": "current", "outcome": "fail", "ms": 130},
-    {"tree": "current", "outcome": "fail", "ms": 132},
-    {"tree": "current", "outcome": "fail", "ms": 127},
     {
-      "tree": "baseline", "outcome": "fail", "ms": 76,
+      "tree": "current", "attempt": 1, "outcome": "fail",
+      "exit_code": 1, "ms": 130,
+      "stdout_log": "current-1.stdout.log",
+      "stderr_log": "current-1.stderr.log"
+    },
+    {
+      "tree": "current", "attempt": 2, "outcome": "fail", "exit_code": 1, "ms": 132,
+      "stdout_log": "current-2.stdout.log", "stderr_log": "current-2.stderr.log"
+    },
+    {
+      "tree": "current", "attempt": 3, "outcome": "fail", "exit_code": 1, "ms": 127,
+      "stdout_log": "current-3.stdout.log", "stderr_log": "current-3.stderr.log"
+    },
+    {
+      "tree": "baseline", "attempt": 1, "outcome": "fail", "exit_code": 1, "ms": 76,
+      "stdout_log": "baseline-1.stdout.log", "stderr_log": "baseline-1.stderr.log",
       "signature": {"kind": "output_hash", "value": ["e389cb89…"]}
     }
   ],
   "baseline_sha": "1335c21d2a5b42b49167e025ecf04d9e98a2e88d",
   "changed_files": ["calc/calc.go"],
+  "log_dir": "/tmp/culpa-logs-123456789",
   "notes": ["HEAD also fails, but differently (output digest e389cb89), so it does not explain this failure."]
 }
 ```
@@ -308,9 +332,18 @@ culpa --json -- go test ./...
 - `runs` 里的某次运行，**只有在签名和顶层不同时**才会带 `signature`。一次失败的
   运行没带，就说明它和顶层那个失败一致。这让一次挂五十个测试的套件也不会把报告
   撑爆。
-- `reason` 和 `hint` 只在 `inconclusive` 时出现。
+- 每次运行都包含运行序号和退出码；`stdout_log`、`stderr_log` 是相对于 `log_dir`
+  的文件名。
+- `stage`、`reason` 和 `hint` 只在 `inconclusive` 时出现。识别到环境阻塞时还会有
+  `environment`，包含 `kind`、`tree`、`attempt` 和 `marker`。
 - 报告走 stdout，每次运行的进度走 stderr，所以 `--json` 管到哪儿都是干净的。
   `--quiet` 可以把进度整个关掉。
+
+除了 `not_reproduced`，culpa 默认会把每次运行的完整 stdout/stderr 保存在私有临时
+目录并输出路径；通过时会删除日志。用 `--log-dir` 指定父目录，或用
+`--no-keep-logs` 关闭保留。测试输出可能含有敏感信息；日志文件权限为 `0600`，目录
+权限为 `0700`，保留后不会自动删除。建议把目录放在工作树外，避免测试命令观察到
+它自己的日志文件。
 
 ## 参数
 
@@ -319,6 +352,8 @@ culpa --json -- go test ./...
 --timeout D           单次运行的最长时间（默认 10m）
 --json                把报告以 JSON 输出到 stdout
 --quiet               不在 stderr 上打每次运行的进度
+--log-dir DIR         保留 stdout/stderr 日志的父目录
+--no-keep-logs        不保留非通过判定的日志
 --signature-regex RE  用这个正则来识别失败，取代框架自动识别
 --link PATH           要 symlink 进 baseline 检出的 gitignored 路径（可重复）
 --no-default-links    不链接内置的默认白名单
@@ -335,6 +370,9 @@ culpa --json -- go test ./...
   跑不起来，你会拿到 `inconclusive`。
 - **它回答的是归属，不是定位。** `caused_by_change` 的意思是「在你未提交的 diff
   里的某处」。它不会收敛到某个文件、某个 hunk 或某一行。
+- **环境识别刻意保持保守。** culpa 不会主动探测任意 Docker、Redis 或数据库服务，
+  只根据准备阶段错误和命令输出来分类已知阻塞。
+- **保留日志可能包含敏感输出并占用磁盘。** 默认权限是私有的，但需要你自行删除。
 - **不自洽的套件**——写共享数据库、绑定固定端口、依赖 cwd 的——在 baseline 检出
   里可能表现不同。两个套件不会同时跑，但它们确实跑在不同的目录里。
 - **Linux 和 macOS。** 它在 Windows 上能编译，CI 也只证明了这一点；测试套件没在

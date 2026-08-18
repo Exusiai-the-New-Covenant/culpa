@@ -231,6 +231,97 @@ exit 0
 	f.assertPristine(before)
 }
 
+func TestSharedNetworkRestrictionIsInconclusive(t *testing.T) {
+	f := newFixture(t)
+	f.script(`
+echo "listen tcp 127.0.0.1:6379: bind: operation not permitted" >&2
+exit 1
+`)
+	f.write("value.txt", "ok")
+	f.commit("environment blocked")
+	f.write("value.txt", "edited")
+	before := f.status()
+
+	rep := f.diagnose()
+	if rep.Verdict != Inconclusive {
+		t.Fatalf("verdict = %q, want inconclusive", rep.Verdict)
+	}
+	if rep.Stage != StageBaseline {
+		t.Errorf("stage = %q, want %q", rep.Stage, StageBaseline)
+	}
+	if rep.Environment == nil || rep.Environment.Kind != "network_bind" {
+		t.Fatalf("environment = %#v, want network_bind", rep.Environment)
+	}
+	f.assertPristine(before)
+}
+
+func TestGenericPermissionMessageCanStillBePreExisting(t *testing.T) {
+	f := newFixture(t)
+	f.script(`
+echo "permission denied"
+exit 1
+`)
+	f.write("value.txt", "ok")
+	f.commit("pre-existing application failure")
+	f.write("value.txt", "edited")
+	before := f.status()
+
+	rep := f.diagnose()
+	if rep.Verdict != PreExisting {
+		t.Fatalf("verdict = %q, want pre_existing (environment: %#v)", rep.Verdict, rep.Environment)
+	}
+	f.assertPristine(before)
+}
+
+func TestEnvironmentalInstabilityIsInconclusiveNotFlaky(t *testing.T) {
+	f := newFixture(t)
+	f.write(".gitignore", ".run-state\n")
+	f.script(`
+if [ ! -f .run-state ]; then
+  touch .run-state
+  echo "listen tcp 127.0.0.1:6379: bind: operation not permitted" >&2
+  exit 1
+fi
+exit 0
+`)
+	f.write("value.txt", "ok")
+	f.commit("environment changes between runs")
+	f.write("value.txt", "edited")
+	before := f.status()
+
+	rep := f.diagnose()
+	if rep.Verdict != Inconclusive {
+		t.Fatalf("verdict = %q, want inconclusive", rep.Verdict)
+	}
+	if rep.Stage != StageCurrentRepeat {
+		t.Errorf("stage = %q, want %q", rep.Stage, StageCurrentRepeat)
+	}
+	if rep.Environment == nil || rep.Environment.Kind != "network_bind" {
+		t.Fatalf("environment = %#v, want network_bind", rep.Environment)
+	}
+	f.assertPristine(before)
+}
+
+func TestCurrentOnlyEnvironmentFailureCanStillBeCausedByChange(t *testing.T) {
+	f := newFixture(t)
+	f.script(`
+if [ "$(cat value.txt)" != "ok" ]; then
+  echo "listen tcp 127.0.0.1:6379: bind: operation not permitted" >&2
+  exit 1
+fi
+`)
+	f.write("value.txt", "ok")
+	f.commit("green at head")
+	f.write("value.txt", "broken")
+	before := f.status()
+
+	rep := f.diagnose()
+	if rep.Verdict != CausedByChange {
+		t.Fatalf("verdict = %q, want caused_by_change (reason: %s)", rep.Verdict, rep.Reason)
+	}
+	f.assertPristine(before)
+}
+
 // A suite that needs a gitignored dependency fails in the isolated checkout for
 // reasons that say nothing about the code. Report that honestly rather than
 // blaming the change.
@@ -339,6 +430,140 @@ func TestMissingCommandIsInconclusiveNotAFailure(t *testing.T) {
 	if rep.Verdict != Inconclusive {
 		t.Fatalf("verdict = %q, want inconclusive; a command that cannot start "+
 			"is not evidence about the code", rep.Verdict)
+	}
+	if rep.Stage != StageCurrent {
+		t.Errorf("stage = %q, want current", rep.Stage)
+	}
+	if rep.Environment == nil || rep.Environment.Kind != "command_unavailable" {
+		t.Fatalf("environment = %#v, want command_unavailable", rep.Environment)
+	}
+}
+
+func TestFailureLogsAreRetained(t *testing.T) {
+	f := newFixture(t)
+	f.script(`
+echo "stdout evidence"
+echo "stderr evidence" >&2
+if [ "$(cat value.txt)" != "ok" ]; then exit 1; fi
+`)
+	f.write("value.txt", "ok")
+	f.commit("green at head")
+	f.write("value.txt", "broken")
+	parent := t.TempDir()
+
+	rep := f.diagnose(func(o *Options) {
+		o.Runs = 1
+		o.KeepLogs = true
+		o.LogDir = parent
+	})
+	if rep.Verdict != CausedByChange {
+		t.Fatalf("verdict = %q, want caused_by_change", rep.Verdict)
+	}
+	if rep.LogDir == "" {
+		t.Fatal("expected retained log directory")
+	}
+	if len(rep.Runs) != 2 {
+		t.Fatalf("runs = %d, want 2", len(rep.Runs))
+	}
+	stdout, err := os.ReadFile(filepath.Join(rep.LogDir, rep.Runs[0].StdoutLog))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderr, err := os.ReadFile(filepath.Join(rep.LogDir, rep.Runs[0].StderrLog))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(stdout), "stdout evidence") || !strings.Contains(string(stderr), "stderr evidence") {
+		t.Fatalf("logs did not retain both streams: stdout=%q stderr=%q", stdout, stderr)
+	}
+	info, err := os.Stat(rep.LogDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o700 {
+		t.Errorf("log dir mode = %o, want 700", info.Mode().Perm())
+	}
+}
+
+func TestRelativeLogParentProducesAbsoluteReportPath(t *testing.T) {
+	f := newFixture(t)
+	f.script("exit 1\n")
+	f.write("value.txt", "ok")
+	f.commit("failing at head")
+	f.write("value.txt", "edited")
+
+	oldDir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	workingDir := t.TempDir()
+	if err := os.Chdir(workingDir); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chdir(oldDir)
+
+	rep := f.diagnose(func(o *Options) {
+		o.Runs = 1
+		o.KeepLogs = true
+		o.LogDir = "logs"
+	})
+	if rep.LogDir == "" || !filepath.IsAbs(rep.LogDir) {
+		t.Fatalf("log dir = %q, want absolute path", rep.LogDir)
+	}
+}
+
+func TestPassingLogsAreRemoved(t *testing.T) {
+	f := newFixture(t)
+	f.script("echo pass\n")
+	f.write("value.txt", "ok")
+	f.commit("green")
+	parent := t.TempDir()
+
+	rep := f.diagnose(func(o *Options) {
+		o.KeepLogs = true
+		o.LogDir = parent
+	})
+	if rep.Verdict != NotReproduced {
+		t.Fatalf("verdict = %q, want not_reproduced", rep.Verdict)
+	}
+	if rep.LogDir != "" || rep.Runs[0].StdoutLog != "" || rep.Runs[0].StderrLog != "" {
+		t.Fatalf("passing logs should be removed: %#v", rep)
+	}
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("log parent contains %d entries, want 0", len(entries))
+	}
+}
+
+func TestLogFailureDoesNotChangeVerdict(t *testing.T) {
+	f := newFixture(t)
+	f.script(`
+if [ "$(cat value.txt)" != "ok" ]; then exit 1; fi
+`)
+	f.write("value.txt", "ok")
+	f.commit("green at head")
+	f.write("value.txt", "broken")
+	logParent := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(logParent, []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rep := f.diagnose(func(o *Options) {
+		o.Runs = 1
+		o.KeepLogs = true
+		o.LogDir = logParent
+	})
+	if rep.Verdict != CausedByChange {
+		t.Fatalf("verdict = %q, want caused_by_change", rep.Verdict)
+	}
+	if rep.LogDir != "" {
+		t.Errorf("log dir = %q, want empty", rep.LogDir)
+	}
+	if len(rep.Notes) == 0 || !strings.Contains(strings.Join(rep.Notes, " "), "Log capture warning") {
+		t.Fatalf("notes = %v, want log capture warning", rep.Notes)
 	}
 }
 

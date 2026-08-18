@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os/exec"
 	"time"
 )
@@ -57,6 +58,8 @@ type Spec struct {
 	Dir     string   // working directory
 	Timeout time.Duration
 	Env     []string // nil inherits the parent environment
+	Stdout  io.Writer
+	Stderr  io.Writer
 }
 
 // maxCapture bounds how much of each stream we keep in memory. Output beyond
@@ -86,8 +89,8 @@ func Run(ctx context.Context, spec Spec) Result {
 	var stdout, stderr limitedBuffer
 	stdout.limit = maxCapture
 	stderr.limit = maxCapture
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	cmd.Stdout = captureWriter{capture: &stdout, mirror: spec.Stdout}
+	cmd.Stderr = captureWriter{capture: &stderr, mirror: spec.Stderr}
 
 	// Put the child in its own process group so a timeout kills the whole tree.
 	// `go test` and `pytest` both spawn helpers that survive a bare SIGKILL to
@@ -126,6 +129,21 @@ func Run(ctx context.Context, spec Spec) Result {
 		}
 	}
 	return res
+}
+
+type captureWriter struct {
+	capture io.Writer
+	mirror  io.Writer
+}
+
+func (w captureWriter) Write(p []byte) (int, error) {
+	if _, err := w.capture.Write(p); err != nil {
+		return 0, err
+	}
+	if w.mirror != nil {
+		_, _ = w.mirror.Write(p)
+	}
+	return len(p), nil
 }
 
 // limitedBuffer keeps the first and last halves of a stream, eliding the

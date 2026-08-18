@@ -44,12 +44,13 @@ func RunLine(run diagnose.Run) string {
 	if tree == diagnose.TreeBaseline {
 		tree = "baseline"
 	}
+	tree = fmt.Sprintf("%s#%d", tree, run.Attempt)
 	detail := ""
 	if run.Signature != nil {
 		detail = truncate(run.Signature.Describe(), 60)
 	}
-	return fmt.Sprintf("  %-9s %-8s %6s  %s",
-		tree, strings.ToUpper(run.Outcome), formatMillis(run.Millis), detail)
+	return fmt.Sprintf("  %-12s %-8s exit=%-3d %6s  %s",
+		tree, strings.ToUpper(run.Outcome), run.ExitCode, formatMillis(run.Millis), detail)
 }
 
 // JSON writes the machine-readable form.
@@ -125,8 +126,24 @@ func body(rep diagnose.Report) []string {
 		lines = append(lines, "culpa does not narrow further than the change as a whole.")
 
 	case diagnose.Inconclusive:
+		if rep.Stage != "" {
+			lines = append(lines, "Failed stage: "+rep.Stage)
+		}
 		if rep.Reason != "" {
 			lines = append(lines, rep.Reason+".")
+		}
+		if rep.Environment != nil {
+			detail := "Environment: " + rep.Environment.Kind
+			if rep.Environment.Tree != "" {
+				detail += " at " + rep.Environment.Tree
+				if rep.Environment.Attempt > 0 {
+					detail += fmt.Sprintf(" run %d", rep.Environment.Attempt)
+				}
+			}
+			if rep.Environment.Marker != "" {
+				detail += " (" + truncate(rep.Environment.Marker, 100) + ")"
+			}
+			lines = append(lines, detail)
 		}
 		if rep.Hint != "" {
 			lines = append(lines, "Hint: "+rep.Hint)
@@ -135,6 +152,9 @@ func body(rep diagnose.Report) []string {
 
 	if len(rep.Linked) > 0 && rep.Verdict != diagnose.NotReproduced {
 		lines = append(lines, "Linked into the baseline checkout: "+strings.Join(rep.Linked, ", "))
+	}
+	if rep.LogDir != "" {
+		lines = append(lines, "Raw logs: "+rep.LogDir)
 	}
 	return lines
 }

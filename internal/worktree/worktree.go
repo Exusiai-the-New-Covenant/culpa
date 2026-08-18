@@ -105,6 +105,47 @@ func ChangedFiles(ctx context.Context, repoRoot string) ([]string, error) {
 	return files, nil
 }
 
+// Preflight verifies the two locations git worktree add must write: the common
+// Git metadata directory and the system temporary directory. It leaves no
+// files behind.
+func Preflight(ctx context.Context, repoRoot string) error {
+	out, err := git(ctx, repoRoot, "rev-parse", "--git-common-dir")
+	if err != nil {
+		return fmt.Errorf("resolve common Git directory: %w", err)
+	}
+	commonDir := strings.TrimSpace(out)
+	if !filepath.IsAbs(commonDir) {
+		commonDir = filepath.Join(repoRoot, commonDir)
+	}
+	probeDir := commonDir
+	worktreesDir := filepath.Join(commonDir, "worktrees")
+	if info, statErr := os.Stat(worktreesDir); statErr == nil && info.IsDir() {
+		probeDir = worktreesDir
+	}
+
+	probe, err := os.CreateTemp(probeDir, ".culpa-write-check-")
+	if err != nil {
+		return fmt.Errorf("Git metadata is not writable: %w", err)
+	}
+	probePath := probe.Name()
+	if err := probe.Close(); err != nil {
+		_ = os.Remove(probePath)
+		return fmt.Errorf("close Git metadata probe: %w", err)
+	}
+	if err := os.Remove(probePath); err != nil {
+		return fmt.Errorf("remove Git metadata probe: %w", err)
+	}
+
+	tempDir, err := os.MkdirTemp("", "culpa-write-check-")
+	if err != nil {
+		return fmt.Errorf("system temporary directory is not writable: %w", err)
+	}
+	if err := os.Remove(tempDir); err != nil {
+		return fmt.Errorf("remove temporary directory probe: %w", err)
+	}
+	return nil
+}
+
 // Create checks out HEAD into a temporary directory and links the requested
 // gitignored paths into it. The caller must Close the result.
 func Create(ctx context.Context, repoRoot string, linkCandidates []string) (*Worktree, error) {

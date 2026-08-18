@@ -36,6 +36,16 @@ const (
 	Inconclusive Verdict = "inconclusive"
 )
 
+const (
+	StageSetup          = "setup"
+	StageCurrent        = "current"
+	StageCurrentRepeat  = "current_repeat"
+	StagePreflight      = "preflight"
+	StageBaselineSetup  = "baseline_setup"
+	StageBaseline       = "baseline"
+	StageBaselineRepeat = "baseline_repeat"
+)
+
 // Tree names where a run happened.
 const (
 	TreeCurrent  = "current"
@@ -52,12 +62,25 @@ const (
 
 // Run records one execution for the report.
 type Run struct {
-	Tree    string `json:"tree"`
-	Outcome string `json:"outcome"`
-	Millis  int64  `json:"ms"`
+	Tree      string `json:"tree"`
+	Attempt   int    `json:"attempt"`
+	Outcome   string `json:"outcome"`
+	ExitCode  int    `json:"exit_code"`
+	Millis    int64  `json:"ms"`
+	StdoutLog string `json:"stdout_log,omitempty"`
+	StderrLog string `json:"stderr_log,omitempty"`
 	// Signature is present only when this run failed *differently* from
 	// Report.Signature. A failed run without one matched it; see compactRuns.
 	Signature *signature.Signature `json:"signature,omitempty"`
+}
+
+// EnvironmentIssue describes an external condition that prevented a reliable
+// comparison. It refines inconclusive without adding a new verdict or exit code.
+type EnvironmentIssue struct {
+	Kind    string `json:"kind"`
+	Tree    string `json:"tree,omitempty"`
+	Attempt int    `json:"attempt,omitempty"`
+	Marker  string `json:"marker,omitempty"`
 }
 
 // Report is culpa's complete output.
@@ -73,10 +96,13 @@ type Report struct {
 	// AlsoFailingAtHead lists failures the change is not responsible for.
 	AlsoFailingAtHead []string `json:"also_failing_at_head,omitempty"`
 
-	Runs         []Run    `json:"runs"`
-	BaselineSHA  string   `json:"baseline_sha,omitempty"`
-	ChangedFiles []string `json:"changed_files,omitempty"`
-	Linked       []string `json:"linked,omitempty"`
+	Runs         []Run             `json:"runs"`
+	BaselineSHA  string            `json:"baseline_sha,omitempty"`
+	ChangedFiles []string          `json:"changed_files,omitempty"`
+	Linked       []string          `json:"linked,omitempty"`
+	Stage        string            `json:"stage,omitempty"`
+	Environment  *EnvironmentIssue `json:"environment,omitempty"`
+	LogDir       string            `json:"log_dir,omitempty"`
 
 	// Reason explains an inconclusive verdict; Hint suggests a fix.
 	Reason string   `json:"reason,omitempty"`
@@ -94,6 +120,10 @@ type Options struct {
 	Runs  int
 	Links []string
 	Regex *regexp.Regexp
+	// KeepLogs retains complete stdout/stderr for every run unless the verdict
+	// is not_reproduced. LogDir selects the parent directory for the log bundle.
+	KeepLogs bool
+	LogDir   string
 	// OnRun is called as each run completes, for live progress.
 	OnRun func(Run)
 }
@@ -102,7 +132,11 @@ type Options struct {
 // cannot answer is reported as Inconclusive with a reason.
 func Diagnose(ctx context.Context, opts Options) (rep Report) {
 	rep = Report{Command: opts.Command}
-	defer func() { rep.compactRuns() }()
+	logs := newLogSession(opts.KeepLogs, opts.LogDir)
+	defer func() {
+		logs.finish(&rep)
+		rep.compactRuns()
+	}()
 
 	if opts.Runs < 1 {
 		opts.Runs = 1
@@ -110,12 +144,12 @@ func Diagnose(ctx context.Context, opts Options) (rep Report) {
 
 	repoRoot, err := worktree.RepoRoot(ctx, opts.Dir)
 	if err != nil {
-		return inconclusive(rep, "culpa needs a git repository to compare against", err.Error())
+		return inconclusive(rep, StageSetup, "culpa needs a git repository to compare against", err.Error(), nil)
 	}
 	sha, err := worktree.HeadSHA(ctx, repoRoot)
 	if err != nil {
-		return inconclusive(rep, "the repository has no commit to use as a baseline",
-			"make an initial commit, then re-run")
+		return inconclusive(rep, StageSetup, "the repository has no commit to use as a baseline",
+			"make an initial commit, then re-run", nil)
 	}
 	rep.BaselineSHA = sha
 	rep.ChangedFiles, _ = worktree.ChangedFiles(ctx, repoRoot)
@@ -123,16 +157,16 @@ func Diagnose(ctx context.Context, opts Options) (rep Report) {
 	sigOpts := signature.Options{Regex: opts.Regex}
 
 	// --- the working tree, first run -------------------------------------
-	first := runner.Run(ctx, runner.Spec{Args: opts.Command, Dir: opts.Dir, Timeout: opts.Timeout})
-	rep.record(&opts, TreeCurrent, first, sigOpts)
+	first := execute(ctx, &opts, &rep, logs, TreeCurrent, 1, opts.Dir, sigOpts)
+	firstEnvironment := classifyEnvironment(first, TreeCurrent, 1)
 
 	if first.StartErr != nil {
-		return inconclusive(rep, "the command could not be started: "+first.StartErr.Error(),
-			"check the command name and that it runs from "+opts.Dir)
+		return inconclusive(rep, StageCurrent, "the command could not be started: "+first.StartErr.Error(),
+			environmentHint(firstEnvironment), firstEnvironment)
 	}
 	if first.TimedOut {
-		return inconclusive(rep, "the command timed out in the working tree",
-			"raise --timeout, or narrow the command to the failing test")
+		return inconclusive(rep, StageCurrent, "the command timed out in the working tree",
+			environmentHint(firstEnvironment), firstEnvironment)
 	}
 	if first.Passed() {
 		rep.Verdict = NotReproduced
@@ -142,16 +176,30 @@ func Diagnose(ctx context.Context, opts Options) (rep Report) {
 	current := signature.Extract(first.Combined(), sigOpts)
 	rep.Signature = &current
 
+	if len(rep.ChangedFiles) > 0 {
+		if err := worktree.Preflight(ctx, repoRoot); err != nil {
+			issue := &EnvironmentIssue{Kind: "git_baseline", Tree: TreeBaseline, Marker: err.Error()}
+			return inconclusive(rep, StagePreflight,
+				"the baseline checkout cannot be created: "+err.Error(), environmentHint(issue), issue)
+		}
+	}
+
 	// --- is the failure even deterministic? ------------------------------
 	for i := 1; i < opts.Runs; i++ {
-		r := runner.Run(ctx, runner.Spec{Args: opts.Command, Dir: opts.Dir, Timeout: opts.Timeout})
-		rep.record(&opts, TreeCurrent, r, sigOpts)
+		attempt := i + 1
+		r := execute(ctx, &opts, &rep, logs, TreeCurrent, attempt, opts.Dir, sigOpts)
+		runEnvironment := classifyEnvironment(r, TreeCurrent, attempt)
 
 		if !r.Usable() {
-			return inconclusive(rep, "a repeat run of the working tree could not complete",
-				"raise --timeout, or use --runs 1 to skip flake detection")
+			return inconclusive(rep, StageCurrentRepeat, "a repeat run of the working tree could not complete",
+				environmentHint(runEnvironment), runEnvironment)
 		}
 		if r.Passed() {
+			if firstEnvironment != nil {
+				return inconclusive(rep, StageCurrentRepeat,
+					"an environmental failure appeared inconsistently in the working tree",
+					environmentHint(firstEnvironment), firstEnvironment)
+			}
 			rep.Verdict = Flaky
 			rep.Notes = append(rep.Notes,
 				fmt.Sprintf("The working tree both passed and failed across %d runs; "+
@@ -159,6 +207,15 @@ func Diagnose(ctx context.Context, opts Options) (rep Report) {
 			return rep
 		}
 		if got := signature.Extract(r.Combined(), sigOpts); !sameFailure(current, got) {
+			if firstEnvironment != nil || runEnvironment != nil {
+				issue := firstEnvironment
+				if issue == nil {
+					issue = runEnvironment
+				}
+				return inconclusive(rep, StageCurrentRepeat,
+					"the working tree produced inconsistent results involving an environmental failure",
+					environmentHint(issue), issue)
+			}
 			rep.Verdict = Flaky
 			rep.Notes = append(rep.Notes,
 				"The working tree failed differently across runs: "+
@@ -170,6 +227,11 @@ func Diagnose(ctx context.Context, opts Options) (rep Report) {
 	// Nothing uncommitted means the working tree *is* HEAD. Checking out a
 	// baseline would run the identical code, so skip it.
 	if len(rep.ChangedFiles) == 0 {
+		if blocksCleanTree(firstEnvironment) {
+			return inconclusive(rep, StageCurrent,
+				"the clean working tree is blocked by the test environment",
+				environmentHint(firstEnvironment), firstEnvironment)
+		}
 		rep.Verdict = PreExisting
 		rep.Notes = append(rep.Notes, "There are no uncommitted changes, so this failure cannot be caused by one.")
 		return rep
@@ -178,19 +240,24 @@ func Diagnose(ctx context.Context, opts Options) (rep Report) {
 	// --- HEAD, in an isolated checkout ------------------------------------
 	wt, err := worktree.Create(ctx, repoRoot, opts.Links)
 	if err != nil {
-		return inconclusive(rep, "could not check out HEAD for comparison: "+err.Error(), "")
+		issue := &EnvironmentIssue{Kind: "git_baseline", Tree: TreeBaseline, Marker: err.Error()}
+		return inconclusive(rep, StageBaselineSetup,
+			"could not check out HEAD for comparison: "+err.Error(), environmentHint(issue), issue)
 	}
 	defer wt.Close()
 	rep.Linked = wt.Linked()
 
-	base := runner.Run(ctx, runner.Spec{Args: opts.Command, Dir: wt.Path, Timeout: opts.Timeout})
-	rep.record(&opts, TreeBaseline, base, sigOpts)
+	base := execute(ctx, &opts, &rep, logs, TreeBaseline, 1, wt.Path, sigOpts)
+	baselineEnvironment := classifyEnvironment(base, TreeBaseline, 1)
 
 	if base.StartErr != nil {
-		return inconclusive(rep, "the command could not be started at HEAD: "+base.StartErr.Error(), linkHint(nil))
+		return inconclusive(rep, StageBaseline,
+			"the command could not be started at HEAD: "+base.StartErr.Error(),
+			linkHint(nil), baselineEnvironment)
 	}
 	if base.TimedOut {
-		return inconclusive(rep, "the command timed out at HEAD", "raise --timeout")
+		return inconclusive(rep, StageBaseline, "the command timed out at HEAD",
+			environmentHint(baselineEnvironment), baselineEnvironment)
 	}
 
 	if base.Passed() {
@@ -201,14 +268,19 @@ func Diagnose(ctx context.Context, opts Options) (rep Report) {
 
 	baseline := signature.Extract(base.Combined(), sigOpts)
 
-	// A baseline that fails only because the isolated checkout is missing
-	// gitignored dependencies is not evidence about the code. Only treat it as
-	// an environment problem if the working tree did *not* have the same
-	// complaint — otherwise it is a genuine pre-existing failure.
-	if missing := missingEnvironment(base.Combined()); missing != "" && missingEnvironment(first.Combined()) == "" {
-		return inconclusive(rep,
-			"HEAD could not run the suite in an isolated checkout ("+missing+")",
-			linkHint(rep.Linked))
+	if sameEnvironment(firstEnvironment, baselineEnvironment) {
+		return inconclusive(rep, StageBaseline,
+			"the working tree and HEAD are blocked by the same environmental failure",
+			environmentHint(baselineEnvironment), baselineEnvironment)
+	}
+	if baselineEnvironment != nil && firstEnvironment == nil {
+		hint := environmentHint(baselineEnvironment)
+		if baselineEnvironment.Kind == "dependency_missing" {
+			hint = linkHint(rep.Linked)
+		}
+		return inconclusive(rep, StageBaseline,
+			"HEAD could not run reliably in the isolated checkout",
+			hint, baselineEnvironment)
 	}
 
 	// --- a failing baseline exonerates the change, so verify it ----------
@@ -219,12 +291,23 @@ func Diagnose(ctx context.Context, opts Options) (rep Report) {
 	// check goes where the harm is.
 	if current.ExplainedBy(baseline) {
 		for i := 1; i < opts.Runs; i++ {
-			r := runner.Run(ctx, runner.Spec{Args: opts.Command, Dir: wt.Path, Timeout: opts.Timeout})
-			rep.record(&opts, TreeBaseline, r, sigOpts)
+			attempt := i + 1
+			r := execute(ctx, &opts, &rep, logs, TreeBaseline, attempt, wt.Path, sigOpts)
+			runEnvironment := classifyEnvironment(r, TreeBaseline, attempt)
 			if !r.Usable() {
-				return inconclusive(rep, "a repeat run of HEAD could not complete", "raise --timeout")
+				return inconclusive(rep, StageBaselineRepeat,
+					"a repeat run of HEAD could not complete", environmentHint(runEnvironment), runEnvironment)
 			}
 			if r.Passed() || !current.ExplainedBy(signature.Extract(r.Combined(), sigOpts)) {
+				if baselineEnvironment != nil || runEnvironment != nil {
+					issue := baselineEnvironment
+					if issue == nil {
+						issue = runEnvironment
+					}
+					return inconclusive(rep, StageBaselineRepeat,
+						"HEAD produced inconsistent results involving an environmental failure",
+						environmentHint(issue), issue)
+				}
 				rep.Verdict = Flaky
 				rep.Notes = append(rep.Notes,
 					"HEAD failed inconsistently, so it cannot be used to exonerate the change.")
@@ -255,8 +338,24 @@ func Diagnose(ctx context.Context, opts Options) (rep Report) {
 	return rep
 }
 
-func (r *Report) record(opts *Options, tree string, res runner.Result, sigOpts signature.Options) {
-	run := Run{Tree: tree, Millis: res.Duration.Milliseconds()}
+func execute(ctx context.Context, opts *Options, rep *Report, logs *logSession, tree string, attempt int, dir string, sigOpts signature.Options) runner.Result {
+	runLog := logs.open(tree, attempt)
+	stdout, stderr := runLog.writers()
+	res := runner.Run(ctx, runner.Spec{
+		Args: opts.Command, Dir: dir, Timeout: opts.Timeout,
+		Stdout: stdout, Stderr: stderr,
+	})
+	logs.errors = append(logs.errors, runLog.close()...)
+	rep.record(opts, tree, attempt, res, sigOpts, runLog)
+	return res
+}
+
+func (r *Report) record(opts *Options, tree string, attempt int, res runner.Result, sigOpts signature.Options, logs *runLog) {
+	run := Run{Tree: tree, Attempt: attempt, ExitCode: res.ExitCode, Millis: res.Duration.Milliseconds()}
+	if logs != nil {
+		run.StdoutLog = logs.stdoutName
+		run.StderrLog = logs.stderrName
+	}
 	switch {
 	case res.StartErr != nil:
 		run.Outcome = OutcomeError
@@ -297,36 +396,13 @@ func (r *Report) compactRuns() {
 	}
 }
 
-func inconclusive(rep Report, reason, hint string) Report {
+func inconclusive(rep Report, stage, reason, hint string, environment *EnvironmentIssue) Report {
 	rep.Verdict = Inconclusive
+	rep.Stage = stage
 	rep.Reason = reason
 	rep.Hint = hint
+	rep.Environment = environment
 	return rep
-}
-
-// environmentMarkers are the ways a project says "a dependency that git ignores
-// is not here". They mean the isolated checkout is incomplete, not that HEAD is
-// broken.
-var environmentMarkers = []string{
-	"Cannot find module",
-	"MODULE_NOT_FOUND",
-	"ModuleNotFoundError",
-	"ImportError: ",
-	"command not found",
-	"executable file not found",
-	"No such file or directory",
-	"cannot find package",
-	"could not determine kind of name for C",
-	"virtualenv",
-}
-
-func missingEnvironment(output string) string {
-	for _, m := range environmentMarkers {
-		if strings.Contains(output, m) {
-			return m
-		}
-	}
-	return ""
 }
 
 func linkHint(linked []string) string {
