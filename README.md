@@ -15,7 +15,69 @@ no LLM, no config file, no dependencies. Your working tree is never modified.
 > which is deliberate. Breaking a test you did not mean to break is precisely
 > culpa. The tool tells you whether this one is yours.
 
-## The problem
+## Install
+
+```sh
+go install github.com/KazdelPotatoLover/culpa@latest
+```
+
+Or build from a checkout:
+
+```sh
+go build -o culpa .
+```
+
+Go 1.21+. No third-party dependencies.
+
+## Usage for agents
+
+When a test fails, run culpa before attempting any fix:
+
+```sh
+culpa -- <your test command>
+```
+
+Then branch on the exit code:
+
+```sh
+culpa -- go test ./...
+case $? in
+  0) # not_reproduced — the failure is gone, nothing to do
+     ;;
+  1) # caused_by_change — your edit broke it, read the diff and fix
+     ;;
+  2) # pre_existing — failure existed before your change, move on
+     ;;
+  3) # flaky — result is non-deterministic, do not act on it
+     ;;
+  4) # inconclusive — see stderr for a hint (usually a missing --link)
+     ;;
+esac
+```
+
+For structured output, pass `--json`:
+
+```sh
+culpa --json -- go test ./...
+```
+
+The JSON verdict, new failures, changed files, and baseline SHA are on stdout;
+progress lines go to stderr so the JSON stays clean for parsing.
+
+**Why this matters for agents.** Without culpa, the only option when a test
+fails is to re-read the changed files and guess at a cause. That guess is wrong
+whenever the failure pre-existed or whenever HEAD also fails but for a different
+reason — and wrong guesses produce edit loops that waste tokens and time. culpa
+turns attribution into a mechanical fact rather than a reasoning problem: one
+extra command prevents the loop entirely.
+
+Point the command at a single failing test to keep each run fast:
+
+```sh
+culpa --runs 1 -- go test -run TestFoo ./pkg
+```
+
+
 
 An agent edits code, runs the tests, and one fails. It cannot tell three cases
 apart:
@@ -61,6 +123,38 @@ CAUSED BY YOUR CHANGE
 
 Matching *which* failure occurred, rather than *that something* failed, is the
 whole reason this is a program and not three lines of shell.
+
+## Benchmark
+
+Four reproducible scenarios, each a throwaway git repository with a known ground
+truth. The naive approach is `git stash --include-untracked && <cmd> && git stash pop`,
+checking only whether HEAD exits non-zero.
+
+| # | scenario | naive | culpa | expected |
+|---|----------|-------|-------|----------|
+| 1 | agent introduced a bug (sanity) | `caused_by_change` ✓ | `caused_by_change` ✓ | `caused_by_change` |
+| 2 | pre-existing failure, agent changed an unrelated file (sanity) | `pre_existing` ✓ | `pre_existing` ✓ | `pre_existing` |
+| 3 | agent created a new file (untracked) with a bug | `pre_existing` ✗ | `caused_by_change` ✓ | `caused_by_change` |
+| 4 | HEAD also fails, but with a different error | `pre_existing` ✗ | `caused_by_change` ✓ | `caused_by_change` |
+
+**naive: 2 / 4 correct. culpa: 4 / 4 correct.**
+
+Scenarios 3 and 4 are the cases that matter in practice.
+
+Scenario 3 reproduces the untracked-file problem described above: stash removes
+the new file, HEAD fails to compile, naive concludes "pre-existing" and sends the
+agent hunting for a bug it did not write. culpa runs HEAD in a separate worktree
+where the file was never present, so HEAD compiles cleanly and the comparison is
+valid.
+
+Scenario 4 covers the case where HEAD has a pre-existing failure but the agent
+introduced a *different* one — an off-by-one versus a panic. Both exits are
+non-zero, so naive reports "pre-existing". culpa extracts the failing test names
+and output signature from each run and sees they do not match, so it correctly
+reports `caused_by_change`.
+
+The scenarios and the script that generates them are in the
+[experiment/](experiment/) directory of this repository.
 
 ## Install
 
