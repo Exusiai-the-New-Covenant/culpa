@@ -14,7 +14,114 @@ culpa -- go test ./internal/api
 > *culpa*，罗马法术语：无意造成的过错——与之相对的是 *dolus*，蓄意为之。你不是
 > 故意弄坏那个测试的，这正是 culpa。这个工具告诉你这次是不是你的。
 
-## 要解决的问题
+## 安装
+
+```sh
+go install github.com/KazdelPotatoLover/culpa@latest
+```
+
+或者从源码构建：
+
+```sh
+go build -o culpa .
+```
+
+需要 Go 1.21+。无第三方依赖。
+
+## Agent 使用方法
+
+测试挂了时，先跑 culpa 再尝试修复：
+
+```sh
+culpa -- <你的测试命令>
+```
+
+然后根据退出码分支处理：
+
+```sh
+culpa -- go test ./...
+case $? in
+  0) # not_reproduced — 失败消失了，什么都不用做
+     ;;
+  1) # caused_by_change — 是你的改动搞坏的，读 diff 然后修
+     ;;
+  2) # pre_existing — 你改动之前就挂了，直接往下走
+     ;;
+  3) # flaky — 结果不确定，不要据此行动
+     ;;
+  4) # inconclusive — 看 stderr 里的提示（通常是缺少 --link）
+     ;;
+esac
+```
+
+需要结构化输出时加 `--json`：
+
+```sh
+culpa --json -- go test ./...
+```
+
+verdict、新增失败、改动文件和 baseline SHA 都在 stdout；每次运行的进度在
+stderr，所以 `--json` 管到哪里 JSON 都是干净的。
+
+**对 agent 的意义。** 没有 culpa 时，测试挂了唯一的办法是重读改动文件然后猜。
+每当失败本来就存在、或者 HEAD 也挂但原因不同，这个猜测就是错的——错误的猜测会
+产生编辑循环，白白消耗 token 和时间。culpa 把归因变成一个机械事实而不是推理问题：
+多跑一条命令，就能彻底避免这个循环。
+
+把命令指向单个失败的测试可以让每次跑得更快：
+
+```sh
+culpa --runs 1 -- go test -run TestFoo ./pkg
+```
+
+### 让 agent 自动使用 culpa
+
+Agent 启动时会读取项目级别的指令文件。把 culpa 规则加进去，就不用每次会话单独
+提醒了。
+
+**Claude Code** — 加到仓库根目录的 `CLAUDE.md`（或 `~/.claude/CLAUDE.md` 全局生效）：
+
+```markdown
+## 测试失败处理
+
+尝试修复失败的测试之前，始终先运行 culpa 判断失败是否由你的改动造成：
+
+    culpa -- <测试命令>
+
+| 退出码 | 判定               | 行动                                   |
+|--------|--------------------|----------------------------------------|
+| 0      | not_reproduced     | 无需处理                               |
+| 1      | caused_by_change   | 读 diff，修复失败                      |
+| 2      | pre_existing       | 不要尝试修复；继续下一个任务           |
+| 3      | flaky              | 不要行动；记录后跳过                   |
+| 4      | inconclusive       | 查看 stderr 的提示，再决定             |
+
+需要结构化输出时用 `--json`。用 `--runs 1` 并指向具体的失败测试可以加快速度。
+```
+
+**Codex** — 加到仓库根目录的 `AGENTS.md`（或 `~/.codex/AGENTS.md` 全局生效）：
+
+```markdown
+## 测试失败处理
+
+尝试修复失败的测试之前，始终先运行 culpa 判断失败是否由你的改动造成：
+
+    culpa -- <测试命令>
+
+| 退出码 | 判定               | 行动                                   |
+|--------|--------------------|----------------------------------------|
+| 0      | not_reproduced     | 无需处理                               |
+| 1      | caused_by_change   | 读 diff，修复失败                      |
+| 2      | pre_existing       | 不要尝试修复；继续下一个任务           |
+| 3      | flaky              | 不要行动；记录后跳过                   |
+| 4      | inconclusive       | 查看 stderr 的提示，再决定             |
+
+需要结构化输出时用 `--json`。用 `--runs 1` 并指向具体的失败测试可以加快速度。
+```
+
+规则内容完全一样，只有文件名不同。
+
+
 
 Agent 改完代码跑测试，挂了一个。它分不清三种情况：
 

@@ -77,6 +77,59 @@ Point the command at a single failing test to keep each run fast:
 culpa --runs 1 -- go test -run TestFoo ./pkg
 ```
 
+### Configuring your agent to use culpa automatically
+
+Agents read a project-level instruction file on startup. Add a culpa rule there
+so it applies without a per-session reminder.
+
+**Claude Code** — add to `CLAUDE.md` in the repo root (or `~/.claude/CLAUDE.md`
+for all projects):
+
+```markdown
+## Test failures
+
+Before attempting to fix a failing test, always run culpa to determine
+whether the failure was caused by your change:
+
+    culpa -- <test command>
+
+| exit | verdict            | action                                      |
+|------|--------------------|---------------------------------------------|
+| 0    | not_reproduced     | nothing to do                               |
+| 1    | caused_by_change   | read the diff and fix the failure           |
+| 2    | pre_existing       | do not attempt a fix; move to the next task |
+| 3    | flaky              | do not act; note it and move on             |
+| 4    | inconclusive       | check stderr for a hint, then decide        |
+
+Use `--json` if you need the verdict in structured form. Use `--runs 1` and
+target the specific failing test to keep the extra runs fast.
+```
+
+**Codex** — add to `AGENTS.md` in the repo root (or `~/.codex/AGENTS.md`
+for all projects):
+
+```markdown
+## Test failures
+
+Before attempting to fix a failing test, always run culpa to determine
+whether the failure was caused by your change:
+
+    culpa -- <test command>
+
+| exit | verdict            | action                                      |
+|------|--------------------|---------------------------------------------|
+| 0    | not_reproduced     | nothing to do                               |
+| 1    | caused_by_change   | read the diff and fix the failure           |
+| 2    | pre_existing       | do not attempt a fix; move to the next task |
+| 3    | flaky              | do not act; note it and move on             |
+| 4    | inconclusive       | check stderr for a hint, then decide        |
+
+Use `--json` if you need the verdict in structured form. Use `--runs 1` and
+target the specific failing test to keep the extra runs fast.
+```
+
+The rule text is identical — only the filename differs.
+
 
 
 An agent edits code, runs the tests, and one fails. It cannot tell three cases
