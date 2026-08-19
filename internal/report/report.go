@@ -102,27 +102,27 @@ func body(rep diagnose.Report) []string {
 
 	case diagnose.PreExisting:
 		if rep.Signature != nil {
-			lines = append(lines, fmt.Sprintf("%s already fails at HEAD (%s).",
-				rep.Signature.Describe(), shortSHA(rep.BaselineSHA)))
+			lines = append(lines, fmt.Sprintf("%s already fails at %s.",
+				rep.Signature.Describe(), baselineLabel(rep)))
 		}
-		// With nothing uncommitted there is no change to exonerate, and the
+		// With no source difference there is no change to exonerate, and the
 		// note already says so.
 		if len(rep.ChangedFiles) > 0 {
-			lines = append(lines, "Your uncommitted changes did not cause this.")
+			lines = append(lines, "Your changes relative to the baseline did not cause this.")
 		}
 
 	case diagnose.CausedByChange:
 		if len(rep.NewFailures) > 0 {
-			lines = append(lines, fmt.Sprintf("%s fails in your working tree and not at HEAD (%s).",
-				strings.Join(rep.NewFailures, ", "), shortSHA(rep.BaselineSHA)))
+			lines = append(lines, fmt.Sprintf("%s fails in your working tree and not at %s.",
+				strings.Join(rep.NewFailures, ", "), baselineLabel(rep)))
 		} else if rep.Signature != nil {
-			lines = append(lines, fmt.Sprintf("%s fails in your working tree and not at HEAD (%s).",
-				rep.Signature.Describe(), shortSHA(rep.BaselineSHA)))
+			lines = append(lines, fmt.Sprintf("%s fails in your working tree and not at %s.",
+				rep.Signature.Describe(), baselineLabel(rep)))
 		}
 		if len(rep.AlsoFailingAtHead) > 0 {
-			lines = append(lines, "Already failing at HEAD, not yours: "+strings.Join(rep.AlsoFailingAtHead, ", "))
+			lines = append(lines, "Already failing at the baseline, not yours: "+strings.Join(rep.AlsoFailingAtHead, ", "))
 		}
-		lines = append(lines, changedSummary(rep.ChangedFiles))
+		lines = append(lines, changedSummary(rep))
 		lines = append(lines, "culpa does not narrow further than the change as a whole.")
 
 	case diagnose.Inconclusive:
@@ -159,15 +159,34 @@ func body(rep diagnose.Report) []string {
 	return lines
 }
 
-func changedSummary(files []string) string {
+func changedSummary(rep diagnose.Report) string {
+	files := rep.ChangedFiles
+	customBase := rep.BaselineRef != "" && rep.BaselineRef != "HEAD"
 	switch n := len(files); {
 	case n == 0:
-		return "No uncommitted files."
+		return "No files differ from the baseline."
 	case n <= 4:
+		if customBase {
+			return fmt.Sprintf("%d file(s) changed relative to %s: %s", n, rep.BaselineRef, strings.Join(files, ", "))
+		}
 		return fmt.Sprintf("%d uncommitted file(s): %s", n, strings.Join(files, ", "))
 	default:
+		if customBase {
+			return fmt.Sprintf("%d files changed relative to %s, including %s", n, rep.BaselineRef, strings.Join(files[:3], ", "))
+		}
 		return fmt.Sprintf("%d uncommitted files, including %s", n, strings.Join(files[:3], ", "))
 	}
+}
+
+func baselineLabel(rep diagnose.Report) string {
+	ref := rep.BaselineRef
+	if ref == "" {
+		ref = "HEAD"
+	}
+	if sha := shortSHA(rep.BaselineSHA); sha != "" {
+		return fmt.Sprintf("%s (%s)", ref, sha)
+	}
+	return ref
 }
 
 func shortSHA(sha string) string {

@@ -53,7 +53,15 @@ func (f *fixture) write(path, content string) {
 
 func (f *fixture) script(content string) {
 	f.t.Helper()
-	full := filepath.Join(f.root, "check.sh")
+	f.scriptAt("check.sh", content)
+}
+
+func (f *fixture) scriptAt(path, content string) {
+	f.t.Helper()
+	full := filepath.Join(f.root, path)
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		f.t.Fatal(err)
+	}
 	if err := os.WriteFile(full, []byte("#!/bin/sh\n"+content), 0o755); err != nil {
 		f.t.Fatal(err)
 	}
@@ -198,7 +206,7 @@ fi
 		t.Errorf("new failures = %v, want [TestValue]", rep.NewFailures)
 	}
 	if len(rep.Notes) == 0 || !strings.Contains(strings.Join(rep.Notes, " "), "differently") {
-		t.Errorf("expected a note that HEAD fails differently, got %v", rep.Notes)
+		t.Errorf("expected a note that the baseline fails differently, got %v", rep.Notes)
 	}
 	f.assertPristine(before)
 }
@@ -404,6 +412,131 @@ exit 1
 	}
 	if got := countRuns(rep, TreeBaseline); got != 0 {
 		t.Errorf("a clean tree needs no baseline checkout, got %d runs", got)
+	}
+	f.assertPristine(before)
+}
+
+func TestBaselinePreservesRepositoryRelativeWorkingDirectory(t *testing.T) {
+	f := newFixture(t)
+	f.scriptAt("ui/check.sh", `
+if [ "$(basename "$PWD")" != "ui" ]; then
+  echo "wrong cwd: $PWD"
+  exit 1
+fi
+echo "--- FAIL: TestValue (0.00s)"
+exit 1
+`)
+	f.write("ui/value.txt", "ok")
+	f.commit("failing ui test")
+	f.write("unrelated.txt", "current edit")
+	before := f.status()
+
+	rep := f.diagnose(func(o *Options) {
+		o.Dir = filepath.Join(f.root, "ui")
+		o.Command = []string{"./check.sh"}
+	})
+	if rep.Verdict != PreExisting {
+		t.Fatalf("verdict = %q, want pre_existing (reason: %s)", rep.Verdict, rep.Reason)
+	}
+	f.assertPristine(before)
+}
+
+func TestDefaultLinksIncludeCurrentProjectDependencies(t *testing.T) {
+	f := newFixture(t)
+	f.write(".gitignore", "ui/node_modules/\n")
+	f.scriptAt("ui/check.sh", `
+if [ ! -f node_modules/token ]; then
+  echo "Cannot find module token"
+  exit 1
+fi
+echo "--- FAIL: TestValue (0.00s)"
+exit 1
+`)
+	f.commit("ui test without installed dependencies")
+	f.write("ui/node_modules/token", "installed")
+	f.write("unrelated.txt", "current edit")
+	before := f.status()
+
+	rep := f.diagnose(func(o *Options) {
+		o.Dir = filepath.Join(f.root, "ui")
+		o.Command = []string{"./check.sh"}
+		o.DefaultLinks = true
+	})
+	if rep.Verdict != PreExisting {
+		t.Fatalf("verdict = %q, want pre_existing (reason: %s)", rep.Verdict, rep.Reason)
+	}
+	if len(rep.Linked) != 1 || rep.Linked[0] != filepath.Join("ui", "node_modules") {
+		t.Fatalf("linked = %v, want [ui/node_modules]", rep.Linked)
+	}
+	f.assertPristine(before)
+}
+
+func TestCustomBaseAttributesACommittedChange(t *testing.T) {
+	f := newFixture(t)
+	f.script(`
+if [ "$(cat value.txt)" != "ok" ]; then
+  echo "--- FAIL: TestValue (0.00s)"
+  exit 1
+fi
+`)
+	f.write("value.txt", "ok")
+	f.commit("green baseline")
+	base := strings.TrimSpace(f.git("rev-parse", "HEAD"))
+
+	f.write("value.txt", "broken")
+	f.commit("commit the regression")
+	before := f.status()
+
+	rep := f.diagnose(func(o *Options) { o.Base = base })
+	if rep.Verdict != CausedByChange {
+		t.Fatalf("verdict = %q, want caused_by_change (reason: %s)", rep.Verdict, rep.Reason)
+	}
+	if rep.BaselineSHA != base || rep.BaselineRef != base {
+		t.Errorf("baseline = %q (%q), want %q", rep.BaselineRef, rep.BaselineSHA, base)
+	}
+	if len(rep.ChangedFiles) != 1 || rep.ChangedFiles[0] != "value.txt" {
+		t.Errorf("changed files = %v, want [value.txt]", rep.ChangedFiles)
+	}
+	f.assertPristine(before)
+}
+
+func TestInvalidCustomBaseIsInconclusive(t *testing.T) {
+	f := newFixture(t)
+	f.script("exit 1\n")
+	f.commit("initial")
+
+	rep := f.diagnose(func(o *Options) { o.Base = "does-not-exist" })
+	if rep.Verdict != Inconclusive || rep.Stage != StageSetup {
+		t.Fatalf("verdict/stage = %q/%q, want inconclusive/setup", rep.Verdict, rep.Stage)
+	}
+	if !strings.Contains(rep.Hint, "--base") {
+		t.Errorf("hint = %q, want --base guidance", rep.Hint)
+	}
+}
+
+func TestChangedDependencyMetadataWarnsAboutSharedDependencies(t *testing.T) {
+	f := newFixture(t)
+	f.write(".gitignore", "ui/node_modules/\n")
+	f.write("ui/package.json", `{"name":"ui","version":"1.0.0"}`)
+	f.scriptAt("ui/check.sh", `
+echo "--- FAIL: TestValue (0.00s)"
+exit 1
+`)
+	f.commit("failing ui test")
+	f.write("ui/package.json", `{"name":"ui","version":"2.0.0"}`)
+	f.write("ui/node_modules/token", "installed")
+	before := f.status()
+
+	rep := f.diagnose(func(o *Options) {
+		o.Dir = filepath.Join(f.root, "ui")
+		o.Command = []string{"./check.sh"}
+		o.DefaultLinks = true
+	})
+	if rep.Verdict != PreExisting {
+		t.Fatalf("verdict = %q, want pre_existing (reason: %s)", rep.Verdict, rep.Reason)
+	}
+	if len(rep.Notes) == 0 || !strings.Contains(strings.Join(rep.Notes, "\n"), "dependency state may not represent") {
+		t.Fatalf("notes = %v, want shared dependency warning", rep.Notes)
 	}
 	f.assertPristine(before)
 }

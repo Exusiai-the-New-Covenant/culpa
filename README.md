@@ -2,11 +2,15 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-**Did my uncommitted changes cause this test failure?**
+**Did my changes since a Git baseline cause this test failure?**
 
 ```
 culpa -- go test ./internal/api
 ```
+
+The default baseline is `HEAD`, so the usual question remains “did my
+uncommitted changes cause this?”. Use `--base HEAD^` after committing to compare
+the current tree with its parent.
 
 One command, one deterministic verdict, encoded in the exit code. No MCP server,
 no LLM, no config file, no dependencies. Your working tree is never modified.
@@ -74,8 +78,10 @@ extra command prevents the loop entirely.
 Point the command at a single failing test to keep each run fast:
 
 ```sh
-culpa --runs 1 -- go test -run TestFoo ./pkg
+culpa -- go test -run TestFoo ./pkg
 ```
+
+Use `--runs 1` only for a quick first pass: it disables flaky-test detection.
 
 ### Configuring your agent to use culpa automatically
 
@@ -101,8 +107,9 @@ whether the failure was caused by your change:
 | 3    | flaky              | do not act; note it and move on             |
 | 4    | inconclusive       | check stderr for a hint, then decide        |
 
-Use `--json` if you need the verdict in structured form. Use `--runs 1` and
-target the specific failing test to keep the extra runs fast.
+Use `--json` if you need the verdict in structured form. Target the specific
+failing test to keep the extra runs fast; use `--runs 1` only when deliberately
+trading away flaky-test detection.
 ```
 
 **Codex** — add to `AGENTS.md` in the repo root (or `~/.codex/AGENTS.md`
@@ -124,8 +131,9 @@ whether the failure was caused by your change:
 | 3    | flaky              | do not act; note it and move on             |
 | 4    | inconclusive       | check stderr for a hint, then decide        |
 
-Use `--json` if you need the verdict in structured form. Use `--runs 1` and
-target the specific failing test to keep the extra runs fast.
+Use `--json` if you need the verdict in structured form. Target the specific
+failing test to keep the extra runs fast; use `--runs 1` only when deliberately
+trading away flaky-test detection.
 ```
 
 The rule text is identical — only the filename differs.
@@ -228,8 +236,8 @@ Go 1.21+. No third-party dependencies.
 | exit | verdict            | meaning                                            |
 | ---- | ------------------ | -------------------------------------------------- |
 | 0    | `not_reproduced`   | the command passes; there is nothing to attribute  |
-| 1    | `caused_by_change` | it fails now and does not fail the same way at HEAD |
-| 2    | `pre_existing`     | HEAD fails the same way; not your change            |
+| 1    | `caused_by_change` | it fails now and not the same way at the baseline   |
+| 2    | `pre_existing`     | the baseline fails the same way; not your change    |
 | 3    | `flaky`            | the same tree gave different outcomes across runs  |
 | 4    | `inconclusive`     | the question could not be asked; see the hint      |
 
@@ -251,7 +259,8 @@ esac
 1. Run the command in your working tree. If it passes → `not_reproduced`.
 2. Run it twice more. If the outcome or the failing set changes → `flaky`, and
    stop; attributing an unstable failure would be guesswork.
-3. Check out HEAD into a **temporary git worktree** and run it there.
+3. Check out the selected baseline into a **temporary git worktree** and run it
+   in the same repository-relative working directory.
 4. Compare *which* failure each produced and answer.
 
 Step 3 is why your working tree is safe: nothing is ever stashed, checked out,
@@ -270,8 +279,8 @@ stripped first, so the same failure hashes the same way across runs.
 Two signatures of different kinds never match: a compile error and a failing
 assertion are not the same event, however similar their exit codes look.
 
-Comparison is **subset**, not equality. If your tree fails `{TestA}` and HEAD
-fails `{TestA, TestB}`, the failure you asked about already existed, so the
+Comparison is **subset**, not equality. If your tree fails `{TestA}` and the
+baseline fails `{TestA, TestB}`, the failure you asked about already existed, so the
 answer is `pre_existing`. Requiring equality would report a new failure and send
 you hunting for a bug you did not write.
 
@@ -288,10 +297,29 @@ That asymmetry is deliberate. The costly mistake is telling you "not your fault"
 when it is, because you stop looking. A flaky baseline is the only way that
 mistake happens, so the extra budget goes there and nowhere else.
 
+## Comparing a committed change
+
+`--base` accepts any commit, branch, or tag. The changed-file list includes
+committed, staged, unstaged, and untracked files relative to that revision:
+
+```sh
+culpa --base HEAD^ -- pnpm --dir ui test -- path/to/test.tsx
+culpa --base main -- go test ./...
+```
+
+The revision is resolved to a commit before any test runs, so a moving branch
+cannot change halfway through the diagnosis.
+
 ## Gitignored dependencies
 
-A fresh checkout of HEAD has no `node_modules`, no `.venv`, no `target/`. culpa
-symlinks a small default allowlist into the baseline checkout:
+A fresh baseline checkout has no `node_modules`, no `.venv`, no `target/`.
+culpa symlinks a small default allowlist into the baseline checkout. It checks
+both the repository root and the current project directory, so running from
+`ui/` automatically finds `ui/node_modules`:
+
+```sh
+culpa --cwd ui -- pnpm test -- path/to/test.tsx
+```
 
 ```
 node_modules  .venv  venv  vendor  target  .next  .turbo
@@ -316,6 +344,11 @@ are absolute or escape the repository are rejected.
 If the baseline fails with a "cannot find module"-shaped error that your working
 tree did not produce, culpa reports `inconclusive` and points at `--link` rather
 than blaming your change.
+
+Linked dependencies still come from the current working tree; they do not make
+the baseline hermetic. If a package manifest or lockfile changed while a
+dependency directory is shared, culpa prints a warning because those installed
+dependencies may not represent the selected baseline.
 
 ## Environment diagnostics
 
@@ -374,10 +407,11 @@ culpa --json -- go test ./...
       "signature": {"kind": "output_hash", "value": ["e389cb89…"]}
     }
   ],
+  "baseline_ref": "HEAD",
   "baseline_sha": "1335c21d2a5b42b49167e025ecf04d9e98a2e88d",
   "changed_files": ["calc/calc.go"],
   "log_dir": "/tmp/culpa-logs-123456789",
-  "notes": ["HEAD also fails, but differently (output digest e389cb89), so it does not explain this failure."]
+  "notes": ["The baseline also fails, but differently (output digest e389cb89), so it does not explain this failure."]
 }
 ```
 
@@ -385,7 +419,8 @@ Field notes:
 
 - `signature.kind` is `test_names`, `regex`, or `output_hash`. For
   `output_hash`, `value` is a single hex digest.
-- `new_failures` — present now, not at HEAD. `also_failing_at_head` — the
+- `baseline_ref` and `baseline_sha` identify the resolved comparison point.
+- `new_failures` — present now, not at the baseline. `also_failing_at_head` — the
   failures your change is not responsible for.
 - A run in `runs` carries a `signature` **only when it differs** from the
   top-level one. A failed run without it matched the headline failure. This
@@ -409,6 +444,8 @@ cannot observe its own logs.
 
 ```
 --runs N              runs of the working tree, to prove determinism (default 3)
+--base REV            Git revision for the baseline checkout (default HEAD)
+--cwd DIR             working directory for both trees
 --timeout D           maximum duration of a single run (default 10m)
 --json                emit the report as JSON on stdout
 --quiet               suppress per-run progress on stderr
@@ -431,8 +468,12 @@ cannot observe its own logs.
 - **A project that depends on a gitignored directory outside the default
   allowlist needs `--link`,** otherwise the baseline cannot run and you get
   `inconclusive`.
+- **Linked dependencies are shared, not historical.** If dependency metadata
+  changed, the installed tree may reflect the current source rather than the
+  baseline; culpa warns but cannot reconstruct an old installation automatically.
 - **It answers attribution, not location.** `caused_by_change` means "somewhere
-  in your uncommitted diff". It does not narrow to a file, a hunk, or a line.
+  in the changes relative to the baseline". It does not narrow to a file, a
+  hunk, or a line.
 - **Environment detection is intentionally conservative.** culpa does not probe
   arbitrary Docker, Redis or database services; it classifies known blockers
   from setup failures and command output.
@@ -440,8 +481,8 @@ cannot observe its own logs.
   private by default but remain until you delete them.
 - **Suites that are not hermetic** — that write to a shared database, bind a
   fixed port, or depend on cwd — may behave differently in the baseline
-  checkout. Two suites cannot run at the same time, but they do run in
-  different directories.
+  checkout. Both use the same repository-relative cwd, but their absolute
+  checkout paths are different.
 - **Linux and macOS.** It compiles on Windows and CI proves that much, but the
   suite is not exercised there and `os.Symlink` needs elevation or Developer
   Mode, so `--link` is unreliable. Treat Windows as unsupported until someone

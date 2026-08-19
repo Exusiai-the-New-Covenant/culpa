@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -71,38 +72,69 @@ func RepoRoot(ctx context.Context, dir string) (string, error) {
 	return strings.TrimSpace(out), nil
 }
 
-// HeadSHA returns the commit culpa will use as the baseline.
-func HeadSHA(ctx context.Context, repoRoot string) (string, error) {
-	out, err := git(ctx, repoRoot, "rev-parse", "HEAD")
+// ResolveRevision returns the commit culpa will use as the baseline.
+func ResolveRevision(ctx context.Context, repoRoot, revision string) (string, error) {
+	out, err := git(ctx, repoRoot, "rev-parse", "--verify", revision+"^{commit}")
 	if err != nil {
-		return "", fmt.Errorf("repository has no commits to use as a baseline: %w", err)
+		return "", fmt.Errorf("resolve baseline revision %q: %w", revision, err)
 	}
 	return strings.TrimSpace(out), nil
 }
 
-// ChangedFiles lists paths that differ from HEAD, including untracked files
+// ChangedFiles lists paths that differ from revision, including untracked files
 // that git does not ignore. This is the change culpa is attributing a failure to.
-func ChangedFiles(ctx context.Context, repoRoot string) ([]string, error) {
-	out, err := git(ctx, repoRoot, "status", "--porcelain=v1", "--untracked-files=all")
+func ChangedFiles(ctx context.Context, repoRoot, revision string) ([]string, error) {
+	tracked, err := git(ctx, repoRoot, "diff", "--name-only", "-z", revision, "--")
 	if err != nil {
 		return nil, err
 	}
+	untracked, err := git(ctx, repoRoot, "ls-files", "--others", "--exclude-standard", "-z")
+	if err != nil {
+		return nil, err
+	}
+
+	seen := make(map[string]bool)
 	var files []string
-	for _, line := range strings.Split(out, "\n") {
-		if len(line) < 4 {
-			continue
-		}
-		// Porcelain v1: "XY <path>", with "XY orig -> new" for renames.
-		path := strings.TrimSpace(line[3:])
-		if i := strings.Index(path, " -> "); i >= 0 {
-			path = path[i+4:]
-		}
-		path = strings.Trim(path, `"`)
-		if path != "" {
-			files = append(files, path)
+	for _, output := range []string{tracked, untracked} {
+		for _, path := range strings.Split(output, "\x00") {
+			if path != "" && !seen[path] {
+				seen[path] = true
+				files = append(files, path)
+			}
 		}
 	}
+	sort.Strings(files)
 	return files, nil
+}
+
+// LinkCandidates returns explicit repository-relative links plus the built-in
+// defaults at both the repository root and the current project directory.
+func LinkCandidates(repoRoot, currentDir string, includeDefaults bool, explicit []string) []string {
+	seen := make(map[string]bool)
+	var candidates []string
+	add := func(path string) {
+		clean := filepath.Clean(path)
+		if !seen[clean] {
+			seen[clean] = true
+			candidates = append(candidates, clean)
+		}
+	}
+
+	if includeDefaults {
+		if rel, err := filepath.Rel(repoRoot, currentDir); err == nil && rel != "." &&
+			rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			for _, path := range DefaultLinks {
+				add(filepath.Join(rel, path))
+			}
+		}
+		for _, path := range DefaultLinks {
+			add(path)
+		}
+	}
+	for _, path := range explicit {
+		add(path)
+	}
+	return candidates
 }
 
 // Preflight verifies the two locations git worktree add must write: the common
@@ -146,9 +178,9 @@ func Preflight(ctx context.Context, repoRoot string) error {
 	return nil
 }
 
-// Create checks out HEAD into a temporary directory and links the requested
+// Create checks out revision into a temporary directory and links the requested
 // gitignored paths into it. The caller must Close the result.
-func Create(ctx context.Context, repoRoot string, linkCandidates []string) (*Worktree, error) {
+func Create(ctx context.Context, repoRoot, revision string, linkCandidates []string) (*Worktree, error) {
 	parent, err := os.MkdirTemp("", "culpa-")
 	if err != nil {
 		return nil, fmt.Errorf("create temp dir: %w", err)
@@ -158,7 +190,7 @@ func Create(ctx context.Context, repoRoot string, linkCandidates []string) (*Wor
 	// of the temp dir that MkdirTemp has not created.
 	path := filepath.Join(parent, "baseline")
 
-	if _, err := git(ctx, repoRoot, "worktree", "add", "--detach", path, "HEAD"); err != nil {
+	if _, err := git(ctx, repoRoot, "worktree", "add", "--detach", path, revision); err != nil {
 		os.RemoveAll(parent)
 		return nil, fmt.Errorf("git worktree add: %w", err)
 	}

@@ -53,7 +53,7 @@ func TestCreateChecksOutHeadNotWorkingTree(t *testing.T) {
 	root := newTestRepo(t)
 	writeFile(t, filepath.Join(root, "app.txt"), "UNCOMMITTED EDIT\n")
 
-	w, err := Create(context.Background(), root, nil)
+	w, err := Create(context.Background(), root, "HEAD", nil)
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
@@ -104,7 +104,7 @@ func TestCloseNeverFollowsSymlinks(t *testing.T) {
 	realDep := filepath.Join(root, "node_modules", "left-pad", "index.js")
 	writeFile(t, realDep, "module.exports = 1\n")
 
-	w, err := Create(context.Background(), root, []string{"node_modules"})
+	w, err := Create(context.Background(), root, "HEAD", []string{"node_modules"})
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
@@ -140,7 +140,7 @@ func TestCloseNeverFollowsSymlinks(t *testing.T) {
 
 func TestCloseIsIdempotentAndPrunesRegistration(t *testing.T) {
 	root := newTestRepo(t)
-	w, err := Create(context.Background(), root, nil)
+	w, err := Create(context.Background(), root, "HEAD", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +167,7 @@ func TestCloseIsIdempotentAndPrunesRegistration(t *testing.T) {
 func TestSkipsPathsAlreadyInTheCheckout(t *testing.T) {
 	root := newTestRepo(t)
 
-	w, err := Create(context.Background(), root, []string{"app.txt"})
+	w, err := Create(context.Background(), root, "HEAD", []string{"app.txt"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +187,7 @@ func TestSkipsPathsAlreadyInTheCheckout(t *testing.T) {
 
 func TestRejectsLinksEscapingTheRepository(t *testing.T) {
 	root := newTestRepo(t)
-	w, err := Create(context.Background(), root, []string{"../elsewhere", "/etc"})
+	w, err := Create(context.Background(), root, "HEAD", []string{"../elsewhere", "/etc"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +204,7 @@ func TestChangedFilesIncludesUntrackedButNotIgnored(t *testing.T) {
 	writeFile(t, filepath.Join(root, "brand new.txt"), "new\n")
 	writeFile(t, filepath.Join(root, "node_modules", "junk.js"), "ignored\n")
 
-	files, err := ChangedFiles(context.Background(), root)
+	files, err := ChangedFiles(context.Background(), root, "HEAD")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,5 +217,47 @@ func TestChangedFilesIncludesUntrackedButNotIgnored(t *testing.T) {
 	}
 	if strings.Contains(got, "node_modules") {
 		t.Errorf("ignored paths must not count as changes, got %v", files)
+	}
+}
+
+func TestChangedFilesIncludesCommittedChangesSinceBaseline(t *testing.T) {
+	root := newTestRepo(t)
+	base, err := ResolveRevision(context.Background(), root, "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writeFile(t, filepath.Join(root, "app.txt"), "committed later\n")
+	cmd := exec.Command("git", "commit", "-am", "later")
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(),
+		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null",
+		"GIT_AUTHOR_NAME=culpa", "GIT_AUTHOR_EMAIL=culpa@example.com",
+		"GIT_COMMITTER_NAME=culpa", "GIT_COMMITTER_EMAIL=culpa@example.com",
+	)
+	if out, commitErr := cmd.CombinedOutput(); commitErr != nil {
+		t.Fatalf("commit: %v\n%s", commitErr, out)
+	}
+
+	files, err := ChangedFiles(context.Background(), root, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 1 || files[0] != "app.txt" {
+		t.Fatalf("changed files = %v, want [app.txt]", files)
+	}
+}
+
+func TestLinkCandidatesIncludeCurrentProjectDefaults(t *testing.T) {
+	root := t.TempDir()
+	current := filepath.Join(root, "ui")
+	candidates := LinkCandidates(root, current, true, []string{"fixtures"})
+
+	want := []string{"ui/node_modules", "node_modules", "fixtures"}
+	joined := strings.Join(candidates, "|")
+	for _, path := range want {
+		if !strings.Contains(joined, filepath.Clean(path)) {
+			t.Errorf("expected %q in candidates, got %v", path, candidates)
+		}
 	}
 }

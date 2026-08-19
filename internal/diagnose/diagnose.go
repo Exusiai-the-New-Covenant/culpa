@@ -3,13 +3,15 @@
 // The flow is deliberately short. Run the suite in the working tree; if it
 // passes there is nothing to explain. Run it again to establish the failure is
 // deterministic, because attributing a flaky failure to anything is nonsense.
-// Then run it once at HEAD in an isolated checkout and compare *which* failure
-// each produced.
+// Then run it once at the selected baseline in an isolated checkout and compare
+// *which* failure each produced.
 package diagnose
 
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -28,9 +30,9 @@ const (
 	NotReproduced Verdict = "not_reproduced"
 	// Flaky means the same tree produced different outcomes across runs.
 	Flaky Verdict = "flaky"
-	// PreExisting means HEAD fails the same way, so the change is not at fault.
+	// PreExisting means the baseline fails the same way, so the change is not at fault.
 	PreExisting Verdict = "pre_existing"
-	// CausedByChange means HEAD is clean and the working tree is not.
+	// CausedByChange means the baseline is clean and the working tree is not.
 	CausedByChange Verdict = "caused_by_change"
 	// Inconclusive means culpa could not ask the question properly.
 	Inconclusive Verdict = "inconclusive"
@@ -90,13 +92,14 @@ type Report struct {
 
 	// Signature is the failure being attributed, absent when nothing failed.
 	Signature *signature.Signature `json:"signature,omitempty"`
-	// NewFailures lists failures present now but not at HEAD. Populated only
+	// NewFailures lists failures present now but not at the baseline. Populated only
 	// for caused_by_change, and only when the framework was recognised.
 	NewFailures []string `json:"new_failures,omitempty"`
 	// AlsoFailingAtHead lists failures the change is not responsible for.
 	AlsoFailingAtHead []string `json:"also_failing_at_head,omitempty"`
 
 	Runs         []Run             `json:"runs"`
+	BaselineRef  string            `json:"baseline_ref,omitempty"`
 	BaselineSHA  string            `json:"baseline_sha,omitempty"`
 	ChangedFiles []string          `json:"changed_files,omitempty"`
 	Linked       []string          `json:"linked,omitempty"`
@@ -114,12 +117,15 @@ type Report struct {
 type Options struct {
 	Command []string
 	Dir     string
+	// Base is the Git revision used for the isolated baseline checkout.
+	Base    string
 	Timeout time.Duration
 	// Runs is how many times the working tree is executed to prove the failure
 	// is deterministic. 1 disables flake detection.
-	Runs  int
-	Links []string
-	Regex *regexp.Regexp
+	Runs         int
+	Links        []string
+	DefaultLinks bool
+	Regex        *regexp.Regexp
 	// KeepLogs retains complete stdout/stderr for every run unless the verdict
 	// is not_reproduced. LogDir selects the parent directory for the log bundle.
 	KeepLogs bool
@@ -141,18 +147,22 @@ func Diagnose(ctx context.Context, opts Options) (rep Report) {
 	if opts.Runs < 1 {
 		opts.Runs = 1
 	}
+	if opts.Base == "" {
+		opts.Base = "HEAD"
+	}
+	rep.BaselineRef = opts.Base
 
 	repoRoot, err := worktree.RepoRoot(ctx, opts.Dir)
 	if err != nil {
 		return inconclusive(rep, StageSetup, "culpa needs a git repository to compare against", err.Error(), nil)
 	}
-	sha, err := worktree.HeadSHA(ctx, repoRoot)
+	sha, err := worktree.ResolveRevision(ctx, repoRoot, opts.Base)
 	if err != nil {
-		return inconclusive(rep, StageSetup, "the repository has no commit to use as a baseline",
-			"make an initial commit, then re-run", nil)
+		return inconclusive(rep, StageSetup, "the baseline revision could not be resolved: "+err.Error(),
+			"choose an existing commit, branch, or tag with --base", nil)
 	}
 	rep.BaselineSHA = sha
-	rep.ChangedFiles, _ = worktree.ChangedFiles(ctx, repoRoot)
+	rep.ChangedFiles, _ = worktree.ChangedFiles(ctx, repoRoot, sha)
 
 	sigOpts := signature.Options{Regex: opts.Regex}
 
@@ -224,8 +234,8 @@ func Diagnose(ctx context.Context, opts Options) (rep Report) {
 		}
 	}
 
-	// Nothing uncommitted means the working tree *is* HEAD. Checking out a
-	// baseline would run the identical code, so skip it.
+	// No changed files means the working tree has the same source as the
+	// baseline. Checking out another tree would run identical code, so skip it.
 	if len(rep.ChangedFiles) == 0 {
 		if blocksCleanTree(firstEnvironment) {
 			return inconclusive(rep, StageCurrent,
@@ -233,30 +243,46 @@ func Diagnose(ctx context.Context, opts Options) (rep Report) {
 				environmentHint(firstEnvironment), firstEnvironment)
 		}
 		rep.Verdict = PreExisting
-		rep.Notes = append(rep.Notes, "There are no uncommitted changes, so this failure cannot be caused by one.")
+		rep.Notes = append(rep.Notes,
+			"There are no source changes relative to "+opts.Base+", so this failure cannot be caused by one.")
 		return rep
 	}
 
-	// --- HEAD, in an isolated checkout ------------------------------------
-	wt, err := worktree.Create(ctx, repoRoot, opts.Links)
+	// --- the selected baseline, in an isolated checkout -------------------
+	linkCandidates := worktree.LinkCandidates(repoRoot, opts.Dir, opts.DefaultLinks, opts.Links)
+	wt, err := worktree.Create(ctx, repoRoot, sha, linkCandidates)
 	if err != nil {
 		issue := &EnvironmentIssue{Kind: "git_baseline", Tree: TreeBaseline, Marker: err.Error()}
 		return inconclusive(rep, StageBaselineSetup,
-			"could not check out HEAD for comparison: "+err.Error(), environmentHint(issue), issue)
+			"could not check out the baseline for comparison: "+err.Error(), environmentHint(issue), issue)
 	}
 	defer wt.Close()
 	rep.Linked = wt.Linked()
+	if note := sharedDependencyNote(rep.ChangedFiles, rep.Linked, opts.Base); note != "" {
+		rep.Notes = append(rep.Notes, note)
+	}
 
-	base := execute(ctx, &opts, &rep, logs, TreeBaseline, 1, wt.Path, sigOpts)
+	baselineDir, err := correspondingDir(repoRoot, opts.Dir, wt.Path)
+	if err != nil {
+		return inconclusive(rep, StageBaselineSetup, "could not map the working directory into the baseline: "+err.Error(),
+			"run culpa from inside the repository", nil)
+	}
+	if info, statErr := os.Stat(baselineDir); statErr != nil || !info.IsDir() {
+		return inconclusive(rep, StageBaselineSetup,
+			"the current working directory does not exist at the selected baseline",
+			"run from the repository root with a command that selects the project explicitly", nil)
+	}
+
+	base := execute(ctx, &opts, &rep, logs, TreeBaseline, 1, baselineDir, sigOpts)
 	baselineEnvironment := classifyEnvironment(base, TreeBaseline, 1)
 
 	if base.StartErr != nil {
 		return inconclusive(rep, StageBaseline,
-			"the command could not be started at HEAD: "+base.StartErr.Error(),
+			"the command could not be started at the baseline: "+base.StartErr.Error(),
 			linkHint(nil), baselineEnvironment)
 	}
 	if base.TimedOut {
-		return inconclusive(rep, StageBaseline, "the command timed out at HEAD",
+		return inconclusive(rep, StageBaseline, "the command timed out at the baseline",
 			environmentHint(baselineEnvironment), baselineEnvironment)
 	}
 
@@ -270,7 +296,7 @@ func Diagnose(ctx context.Context, opts Options) (rep Report) {
 
 	if sameEnvironment(firstEnvironment, baselineEnvironment) {
 		return inconclusive(rep, StageBaseline,
-			"the working tree and HEAD are blocked by the same environmental failure",
+			"the working tree and baseline are blocked by the same environmental failure",
 			environmentHint(baselineEnvironment), baselineEnvironment)
 	}
 	if baselineEnvironment != nil && firstEnvironment == nil {
@@ -279,7 +305,7 @@ func Diagnose(ctx context.Context, opts Options) (rep Report) {
 			hint = linkHint(rep.Linked)
 		}
 		return inconclusive(rep, StageBaseline,
-			"HEAD could not run reliably in the isolated checkout",
+			"the baseline could not run reliably in the isolated checkout",
 			hint, baselineEnvironment)
 	}
 
@@ -292,11 +318,11 @@ func Diagnose(ctx context.Context, opts Options) (rep Report) {
 	if current.ExplainedBy(baseline) {
 		for i := 1; i < opts.Runs; i++ {
 			attempt := i + 1
-			r := execute(ctx, &opts, &rep, logs, TreeBaseline, attempt, wt.Path, sigOpts)
+			r := execute(ctx, &opts, &rep, logs, TreeBaseline, attempt, baselineDir, sigOpts)
 			runEnvironment := classifyEnvironment(r, TreeBaseline, attempt)
 			if !r.Usable() {
 				return inconclusive(rep, StageBaselineRepeat,
-					"a repeat run of HEAD could not complete", environmentHint(runEnvironment), runEnvironment)
+					"a repeat run of the baseline could not complete", environmentHint(runEnvironment), runEnvironment)
 			}
 			if r.Passed() || !current.ExplainedBy(signature.Extract(r.Combined(), sigOpts)) {
 				if baselineEnvironment != nil || runEnvironment != nil {
@@ -305,12 +331,12 @@ func Diagnose(ctx context.Context, opts Options) (rep Report) {
 						issue = runEnvironment
 					}
 					return inconclusive(rep, StageBaselineRepeat,
-						"HEAD produced inconsistent results involving an environmental failure",
+						"the baseline produced inconsistent results involving an environmental failure",
 						environmentHint(issue), issue)
 				}
 				rep.Verdict = Flaky
 				rep.Notes = append(rep.Notes,
-					"HEAD failed inconsistently, so it cannot be used to exonerate the change.")
+					"The baseline failed inconsistently, so it cannot be used to exonerate the change.")
 				return rep
 			}
 		}
@@ -333,9 +359,20 @@ func Diagnose(ctx context.Context, opts Options) (rep Report) {
 		rep.AlsoFailingAtHead = shared
 	} else {
 		rep.Notes = append(rep.Notes,
-			"HEAD also fails, but differently ("+baseline.Describe()+"), so it does not explain this failure.")
+			"The baseline also fails, but differently ("+baseline.Describe()+"), so it does not explain this failure.")
 	}
 	return rep
+}
+
+func correspondingDir(repoRoot, currentDir, baselineRoot string) (string, error) {
+	rel, err := filepath.Rel(repoRoot, currentDir)
+	if err != nil {
+		return "", err
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("working directory is outside the repository")
+	}
+	return filepath.Join(baselineRoot, rel), nil
 }
 
 func execute(ctx context.Context, opts *Options, rep *Report, logs *logSession, tree string, attempt int, dir string, sigOpts signature.Options) runner.Result {

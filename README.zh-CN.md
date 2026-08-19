@@ -2,11 +2,14 @@
 
 [English](README.md) · **简体中文**
 
-**这个测试挂了，是我的未提交改动搞的吗？**
+**这个测试挂了，是我相对某个 Git 基线的改动搞的吗？**
 
 ```
 culpa -- go test ./internal/api
 ```
+
+默认基线是 `HEAD`，所以日常问题仍然是「是不是未提交改动造成的」。改动提交以后，可以
+用 `--base HEAD^` 把当前版本与父提交比较。
 
 一条命令，一个确定性判定，编码在退出码里。没有 MCP server，没有 LLM，没有配置
 文件，没有依赖。你的工作区全程不会被改动。
@@ -71,8 +74,10 @@ stderr，所以 `--json` 管到哪里 JSON 都是干净的。
 把命令指向单个失败的测试可以让每次跑得更快：
 
 ```sh
-culpa --runs 1 -- go test -run TestFoo ./pkg
+culpa -- go test -run TestFoo ./pkg
 ```
+
+`--runs 1` 只适合快速初筛，因为它会关闭 flaky 检测。
 
 ### 让 agent 自动使用 culpa
 
@@ -96,7 +101,8 @@ Agent 启动时会读取项目级别的指令文件。把 culpa 规则加进去�
 | 3      | flaky              | 不要行动；记录后跳过                   |
 | 4      | inconclusive       | 查看 stderr 的提示，再决定             |
 
-需要结构化输出时用 `--json`。用 `--runs 1` 并指向具体的失败测试可以加快速度。
+需要结构化输出时用 `--json`。优先指向具体失败测试；只有明确接受关闭 flaky 检测时
+才使用 `--runs 1`。
 ```
 
 **Codex** — 加到仓库根目录的 `AGENTS.md`（或 `~/.codex/AGENTS.md` 全局生效）：
@@ -116,7 +122,8 @@ Agent 启动时会读取项目级别的指令文件。把 culpa 规则加进去�
 | 3      | flaky              | 不要行动；记录后跳过                   |
 | 4      | inconclusive       | 查看 stderr 的提示，再决定             |
 
-需要结构化输出时用 `--json`。用 `--runs 1` 并指向具体的失败测试可以加快速度。
+需要结构化输出时用 `--json`。优先指向具体失败测试；只有明确接受关闭 flaky 检测时
+才使用 `--runs 1`。
 ```
 
 规则内容完全一样，只有文件名不同。
@@ -183,8 +190,8 @@ go build -o culpa .
 | 退出码 | 判定               | 含义                                   |
 | ------ | ------------------ | -------------------------------------- |
 | 0      | `not_reproduced`   | 命令是过的，没什么可归因               |
-| 1      | `caused_by_change` | 现在挂，且 HEAD 不以同样的方式挂       |
-| 2      | `pre_existing`     | HEAD 以同样的方式挂，不是你的改动      |
+| 1      | `caused_by_change` | 现在挂，且基线不以同样的方式挂         |
+| 2      | `pre_existing`     | 基线以同样的方式挂，不是你的改动        |
 | 3      | `flaky`            | 同一棵树多次运行结果不一致             |
 | 4      | `inconclusive`     | 这个问题问不出来，看 hint              |
 
@@ -205,7 +212,7 @@ esac
 1. 在你的工作区跑一次命令。过了 → `not_reproduced`。
 2. 再跑两次。结果或失败集合变了 → `flaky`，到此为止；对一个不稳定的失败做归因
    就是瞎猜。
-3. 把 HEAD 检出到一个**临时 git worktree**，在那里再跑一次。
+3. 把选定基线检出到一个**临时 git worktree**，并在与当前目录相同的仓库相对目录中运行。
 4. 比较两边各自产生了**哪一个**失败，然后回答。
 
 第 3 步是你的工作区安全的原因：全程不 stash、不原地检出、不原地回滚。baseline
@@ -221,7 +228,7 @@ culpa 识别的是「哪一个失败」，不是数退出码。它认得 `go tes
 两个不同种类的签名永远不匹配：编译错误和断言失败不是同一件事，不管它们的退出码
 看起来多像。
 
-比较用的是**子集**，不是相等。如果你的树挂 `{TestA}` 而 HEAD 挂
+比较用的是**子集**，不是相等。如果你的树挂 `{TestA}` 而基线挂
 `{TestA, TestB}`，你问的那个失败本来就存在，所以答案是 `pre_existing`。要求相等
 的话会报出一个新失败，把你支去找一个你没写过的 bug。
 
@@ -237,10 +244,27 @@ culpa 识别的是「哪一个失败」，不是数退出码。它认得 `go tes
 你会就此停止查找。而这种错只可能由一个 flaky 的 baseline 造成，所以多出来的预算
 全花在那里，别处一分不给。
 
+## 比较已经提交的改动
+
+`--base` 接受任意 commit、branch 或 tag。改动文件列表会包含相对该版本的已提交、
+已暂存、未暂存和未跟踪文件：
+
+```sh
+culpa --base HEAD^ -- pnpm --dir ui test -- path/to/test.tsx
+culpa --base main -- go test ./...
+```
+
+测试开始前会先把 revision 解析成确定的 commit，因此诊断过程中分支移动不会改变基线。
+
 ## 被 gitignore 掉的依赖
 
-新检出的 HEAD 里没有 `node_modules`，没有 `.venv`，没有 `target/`。culpa 会把一个
-很短的默认白名单 symlink 进 baseline 检出：
+新检出的 baseline 里没有 `node_modules`，没有 `.venv`，没有 `target/`。culpa 会把一个
+很短的默认白名单 symlink 进 baseline 检出。它会同时检查仓库根目录和当前子项目目录，
+因此从 `ui/` 运行时会自动找到 `ui/node_modules`：
+
+```sh
+culpa --cwd ui -- pnpm test -- path/to/test.tsx
+```
 
 ```
 node_modules  .venv  venv  vendor  target  .next  .turbo
@@ -262,6 +286,10 @@ culpa --link .cache --link fixtures/big -- npm test
 
 如果 baseline 挂在一个形如「找不到模块」的错误上，而你的工作区并没有产生这个
 错误，culpa 会报 `inconclusive` 并指向 `--link`，而不是赖到你的改动头上。
+
+链接的依赖仍然来自当前工作树，不能让 baseline 变成完全隔离的历史环境。如果共享依赖
+目录的同时修改了 package manifest 或 lockfile，culpa 会输出警告，因为现有依赖可能
+并不代表所选基线。
 
 ## 环境诊断
 
@@ -316,10 +344,11 @@ culpa --json -- go test ./...
       "signature": {"kind": "output_hash", "value": ["e389cb89…"]}
     }
   ],
+  "baseline_ref": "HEAD",
   "baseline_sha": "1335c21d2a5b42b49167e025ecf04d9e98a2e88d",
   "changed_files": ["calc/calc.go"],
   "log_dir": "/tmp/culpa-logs-123456789",
-  "notes": ["HEAD also fails, but differently (output digest e389cb89), so it does not explain this failure."]
+  "notes": ["The baseline also fails, but differently (output digest e389cb89), so it does not explain this failure."]
 }
 ```
 
@@ -327,7 +356,8 @@ culpa --json -- go test ./...
 
 - `signature.kind` 是 `test_names`、`regex` 或 `output_hash`。是 `output_hash`
   时，`value` 是单个十六进制摘要。
-- `new_failures`——现在有、HEAD 上没有的失败。`also_failing_at_head`——不该由你
+- `baseline_ref` 和 `baseline_sha` 标识解析后的比较点。
+- `new_failures`——现在有、基线上没有的失败。`also_failing_at_head`——不该由你
   的改动负责的那些。
 - `runs` 里的某次运行，**只有在签名和顶层不同时**才会带 `signature`。一次失败的
   运行没带，就说明它和顶层那个失败一致。这让一次挂五十个测试的套件也不会把报告
@@ -349,6 +379,8 @@ culpa --json -- go test ./...
 
 ```
 --runs N              工作区的运行次数，用来证明确定性（默认 3）
+--base REV            baseline 使用的 Git revision（默认 HEAD）
+--cwd DIR             两棵树共同使用的工作目录
 --timeout D           单次运行的最长时间（默认 10m）
 --json                把报告以 JSON 输出到 stdout
 --quiet               不在 stderr 上打每次运行的进度
@@ -368,13 +400,15 @@ culpa --json -- go test ./...
 - **只支持 git。** 没有 hg，没有 svn，没有非版本化的目录。
 - **依赖了默认白名单之外的 gitignored 目录的项目需要 `--link`，**否则 baseline
   跑不起来，你会拿到 `inconclusive`。
-- **它回答的是归属，不是定位。** `caused_by_change` 的意思是「在你未提交的 diff
-  里的某处」。它不会收敛到某个文件、某个 hunk 或某一行。
+- **链接依赖是共享的，不是历史快照。**依赖元数据有改动时，已安装目录可能代表当前
+  源码而不是 baseline；culpa 会警告，但不会自动重建旧版本依赖。
+- **它回答的是归属，不是定位。** `caused_by_change` 的意思是「在你相对 baseline
+  的改动里的某处」。它不会收敛到某个文件、某个 hunk 或某一行。
 - **环境识别刻意保持保守。** culpa 不会主动探测任意 Docker、Redis 或数据库服务，
   只根据准备阶段错误和命令输出来分类已知阻塞。
 - **保留日志可能包含敏感输出并占用磁盘。** 默认权限是私有的，但需要你自行删除。
 - **不自洽的套件**——写共享数据库、绑定固定端口、依赖 cwd 的——在 baseline 检出
-  里可能表现不同。两个套件不会同时跑，但它们确实跑在不同的目录里。
+  里可能表现不同。两边使用相同的仓库相对 cwd，但绝对检出路径仍然不同。
 - **Linux 和 macOS。** 它在 Windows 上能编译，CI 也只证明了这一点；测试套件没在
   那里跑过，而且 `os.Symlink` 需要提权或开发者模式，所以 `--link` 不可靠。在有人
   反馈之前，把 Windows 当作不支持。

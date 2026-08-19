@@ -4,8 +4,8 @@
 //	culpa -- go test ./internal/api
 //
 // It runs the suite in the working tree, checks the failure is deterministic,
-// then runs it again at HEAD in an isolated checkout and compares which failure
-// each produced. The working tree is never modified.
+// then runs it again at a selected Git baseline in an isolated checkout and
+// compares which failure each produced. The working tree is never modified.
 package main
 
 import (
@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"syscall"
@@ -22,10 +23,9 @@ import (
 
 	"github.com/KazdelPotatoLover/culpa/internal/diagnose"
 	"github.com/KazdelPotatoLover/culpa/internal/report"
-	"github.com/KazdelPotatoLover/culpa/internal/worktree"
 )
 
-const version = "0.2.0"
+const version = "0.3.0"
 
 type stringList []string
 
@@ -44,6 +44,8 @@ func main() {
 
 	var (
 		runs        = fs.Int("runs", 3, "run the working tree this many times to prove the failure is deterministic (1 disables flake detection)")
+		base        = fs.String("base", "HEAD", "Git revision to use for the baseline checkout")
+		workingDir  = fs.String("cwd", "", "working directory for both trees (relative to the current directory)")
 		timeout     = fs.Duration("timeout", 10*time.Minute, "maximum duration of a single run")
 		asJSON      = fs.Bool("json", false, "emit the report as JSON on stdout")
 		quiet       = fs.Bool("quiet", false, "suppress per-run progress on stderr")
@@ -88,10 +90,17 @@ func main() {
 		fmt.Fprintf(os.Stderr, "culpa: %v\n", err)
 		os.Exit(report.ExitInconclusive)
 	}
-
-	linkPaths := links
-	if !*noDefaults {
-		linkPaths = append(append(stringList{}, worktree.DefaultLinks...), links...)
+	runDir := cwd
+	if *workingDir != "" {
+		runDir = *workingDir
+		if !filepath.IsAbs(runDir) {
+			runDir = filepath.Join(cwd, runDir)
+		}
+		runDir, err = filepath.Abs(runDir)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "culpa: resolve --cwd: %v\n", err)
+			os.Exit(report.ExitInconclusive)
+		}
 	}
 
 	// A cancelled context unwinds through diagnose, which lets its deferred
@@ -101,14 +110,16 @@ func main() {
 	defer stop()
 
 	opts := diagnose.Options{
-		Command:  command,
-		Dir:      cwd,
-		Timeout:  *timeout,
-		Runs:     *runs,
-		Links:    linkPaths,
-		Regex:    re,
-		KeepLogs: !*noKeepLogs,
-		LogDir:   *logDir,
+		Command:      command,
+		Dir:          runDir,
+		Base:         *base,
+		Timeout:      *timeout,
+		Runs:         *runs,
+		Links:        links,
+		DefaultLinks: !*noDefaults,
+		Regex:        re,
+		KeepLogs:     !*noKeepLogs,
+		LogDir:       *logDir,
 	}
 	if !*quiet {
 		fmt.Fprintf(os.Stderr, "culpa: %s\n", strings.Join(command, " "))
@@ -140,20 +151,22 @@ Usage:
 
 Examples:
   culpa -- go test ./internal/api
+  culpa --base HEAD^ -- go test ./internal/api
+  culpa --cwd ui -- pnpm test
   culpa --json -- pytest tests/test_user.py
-  culpa --link node_modules -- npm test
   culpa --log-dir /tmp/culpa-logs -- pytest tests/test_user.py
   culpa --runs 1 -- cargo test          # skip flake detection on a slow suite
 
 Verdicts and exit codes:
   0  not_reproduced     the command passes; there is nothing to attribute
-  1  caused_by_change   it fails now and does not fail the same way at HEAD
-  2  pre_existing       HEAD fails the same way; not your change
+  1  caused_by_change   it fails now and not the same way at the baseline
+  2  pre_existing       the baseline fails the same way; not your change
   3  flaky              the same tree gave different outcomes
   4  inconclusive       the question could not be asked; see the hint
 
-culpa runs the command in your working directory and, for the baseline, in a
-temporary checkout of HEAD. Your working tree is never modified.
+culpa runs the command in your working directory and, for the baseline, in the
+same repository-relative directory of a temporary checkout. Your working tree
+is never modified.
 
 Flags:
 `)
